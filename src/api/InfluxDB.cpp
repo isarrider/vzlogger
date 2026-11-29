@@ -60,8 +60,8 @@ static std::string format_duration(time_t seconds) {
 
 vz::api::InfluxDB::InfluxDB(const Channel::Ptr &ch, const std::list<Option> &pOptions)
 	: ApiIF(ch), _response(new vz::api::CurlResponse()), _last_timestamp(0), _send_failed(false),
-	  _outage_start(0), _recovery_started(false), _last_progress_log(0), _recovery_sent(0),
-	  _dropped(0), _lastReadingSent(0) {
+	  _outage_start(0), _outage_duration(0), _recovery_started(false), _last_progress_log(0),
+	  _recovery_sent(0), _dropped(0), _lastReadingSent(0) {
 	OptionList optlist;
 	print(log_debug, "InfluxDB API initialize", ch->name());
 
@@ -429,6 +429,7 @@ void vz::api::InfluxDB::send() {
 						"InfluxDB insert succeeded again, sent %i queued readings, %i still queued",
 						channel()->name(), request_body_lines, _values.size());
 					_recovery_started = true;
+					_outage_duration = now - _outage_start;
 					_last_progress_log = now;
 				}
 				if (_values.empty()) {
@@ -439,7 +440,7 @@ void vz::api::InfluxDB::send() {
 							  "InfluxDB caught up: all %zu queued readings sent (outage %s, %zu "
 							  "dropped)",
 							  channel()->name(), _recovery_sent,
-							  format_duration(now - _outage_start).c_str(), _dropped);
+							  format_duration(_outage_duration).c_str(), _dropped);
 					}
 					_send_failed = false;
 					_recovery_started = false;
