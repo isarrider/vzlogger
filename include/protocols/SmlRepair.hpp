@@ -11,10 +11,17 @@
  * readings are not affected, but the log fills up. sml_repair_transaction_id()
  * restores the original byte, so libsml parses the frame without errors.
  *
- * Only the transaction ID is ever changed. A repair is accepted only if one
- * single-byte change makes both the message CRC and the transport CRC valid,
- * and no other single-byte change in that transaction ID does. Readings are
- * never touched, so a wrong repair cannot change a value.
+ * Only the transaction ID is ever changed. The transaction IDs of the messages
+ * in a frame count up by one, so the correct ID is predicted from the
+ * neighbouring messages (previous + 1, next - 1). A repair is accepted only if
+ * exactly one message has a bad CRC, its neighbours agree on the prediction, and
+ * the predicted ID makes both the message CRC and the transport CRC valid.
+ *
+ * Searching for any ID that makes the CRC match would not be safe: the two CRCs
+ * are not independent (the transport CRC covers each message together with its
+ * own CRC), and a chance match would make libsml accept a corrupted reading in
+ * the same message. A predicted ID cannot do that: if the ID was not corrupted,
+ * the prediction equals the received ID and nothing is changed.
  */
 
 #ifndef _SmlRepair_hpp_
