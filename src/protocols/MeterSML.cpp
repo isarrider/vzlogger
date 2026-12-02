@@ -27,6 +27,7 @@
  * along with volkszaehler.org. If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include <algorithm>
 #include <errno.h>
 #include <math.h>
 #include <stdio.h>
@@ -34,6 +35,7 @@
 #include <string.h>
 #include <sys/time.h>
 #include <unistd.h>
+#include <vector>
 
 /* serial port */
 #include <fcntl.h>
@@ -113,6 +115,7 @@ MeterSML::MeterSML(std::list<Option> options)
 		/* using default value if not specified */
 		_repair_crc_errors = false;
 	}
+	_crc_frames = 0;
 	_crc_repaired = 0;
 	_crc_not_repaired = 0;
 	_crc_month = -1;
@@ -305,15 +308,23 @@ ssize_t MeterSML::read(std::vector<Reading> &rds, size_t n) {
 		// (e.g. EasyMeter Q3A, about every 10 minutes). Restore it, so that libsml
 		// parses the frame without dropping a message. Only counted here, the total
 		// is logged once a month by _crc_monthly_report().
+		if (_repair_crc_errors)
+			_crc_frames++;
 		if (crc_error && _repair_crc_errors) {
 			size_t offset = 0;
+			const std::string received((const char *)buffer, bytes); // before the repair
 			if (sml_repair_transaction_id(buffer, bytes, &offset) == SmlRepairResult::Repaired) {
 				_crc_repaired++;
 				crc_error = false;
-				print(log_debug, "SML frame repaired: transaction ID byte at offset 0x%zx",
-					  name().c_str(), offset);
+				const std::string kind = sml_describe_transaction_id_repair(
+					buffer, bytes, offset, (unsigned char)received[offset]);
+				_crc_count(_crc_repaired_kinds, kind);
+				print(log_debug, "SML frame repaired: %s (offset 0x%zx, 0x%02x -> 0x%02x)",
+					  name().c_str(), kind.c_str(), offset, (unsigned char)received[offset],
+					  buffer[offset]);
 			} else {
 				_crc_not_repaired++;
+				_crc_count(_crc_not_repaired_kinds, sml_describe_crc_error(buffer, bytes));
 			}
 		}
 
@@ -520,11 +531,20 @@ int MeterSML::_openDevice(struct termios *old_tio, speed_t baudrate) {
 }
 
 /*
- * Log how many frames were repaired and how many CRC errors could not be repaired,
- * once a month: at the first frame after the month has changed (local time of the
- * vzlogger host or container), covering the month that has just ended. The counters
- * live in memory, so after a restart the first summary only covers the time since
- * the start.
+ * Monthly report of CRC errors, when repair_crc_errors is set.
+ *
+ * Logged at the first frame after the month has changed (local time of the vzlogger
+ * host or container), covering the month that has just ended. All lines start with
+ * "SML CRC report <period>:" so they can be found with grep. Example:
+ *
+ *   SML CRC report 2026-12: 2678391 frames, 4380 with a CRC error (0.164 %): 4378 repaired,
+ *     2 not repairable
+ *   SML CRC report 2026-12: repaired 4378x transaction ID of SML_PublicOpen.Res, last byte
+ *     3 too low; on average every 10.2 min; first 2026-12-01 00:08:49, last 2026-12-31 23:58:49
+ *   SML CRC report 2026-12: not repaired 2x message CRC mismatch in SML_GetList.Res; ...
+ *
+ * The counters live in memory, so after a restart the first report only covers the time
+ * since the start ("2026-12 (since 2026-12-14 09:12)").
  */
 void MeterSML::_crc_monthly_report() {
 	time_t now = time(NULL);
@@ -544,18 +564,82 @@ void MeterSML::_crc_monthly_report() {
 	char period[64];
 	struct tm since;
 	localtime_r(&_crc_since, &since);
-	if (_crc_full_month) {
-		strftime(period, sizeof(period), "in %Y-%m", &since);
-	} else {
-		strftime(period, sizeof(period), "since start on %Y-%m-%d %H:%M", &since);
-	}
-	print(log_warning,
-		  "SML CRC errors %s: %lu repaired (corrupted transaction ID), %lu not repairable",
-		  name().c_str(), period, _crc_repaired, _crc_not_repaired);
+	if (_crc_full_month)
+		strftime(period, sizeof(period), "%Y-%m", &since);
+	else
+		strftime(period, sizeof(period), "%Y-%m (since %Y-%m-%d %H:%M)", &since);
 
+	const unsigned long errors = _crc_repaired + _crc_not_repaired;
+	if (errors == 0) {
+		print(log_warning, "SML CRC report %s: %lu frames, no CRC errors", name().c_str(), period,
+			  _crc_frames);
+	} else {
+		print(log_warning,
+			  "SML CRC report %s: %lu frames, %lu with a CRC error (%.3f %%): %lu repaired, %lu "
+			  "not repairable",
+			  name().c_str(), period, _crc_frames, errors,
+			  _crc_frames ? 100.0 * errors / _crc_frames : 0.0, _crc_repaired, _crc_not_repaired);
+		const time_t duration = now - _crc_since;
+		_crc_report_kinds(period, "repaired", _crc_repaired_kinds, duration);
+		_crc_report_kinds(period, "not repaired", _crc_not_repaired_kinds, duration);
+	}
+
+	_crc_frames = 0;
 	_crc_repaired = 0;
 	_crc_not_repaired = 0;
+	_crc_repaired_kinds.clear();
+	_crc_not_repaired_kinds.clear();
 	_crc_month = month;
 	_crc_since = now;
 	_crc_full_month = true;
+}
+
+// count one CRC error of the given kind, with the time of its first and last occurrence
+void MeterSML::_crc_count(std::map<std::string, CrcKind> &kinds, const std::string &kind) {
+	const time_t now = time(NULL);
+	CrcKind &k = kinds[kind];
+	if (k.count++ == 0)
+		k.first = now;
+	k.last = now;
+}
+
+// one report line per kind, most frequent first, at most 20 kinds
+void MeterSML::_crc_report_kinds(const char *period, const char *what,
+								 const std::map<std::string, CrcKind> &kinds, time_t duration) {
+	std::vector<std::pair<std::string, CrcKind>> sorted(kinds.begin(), kinds.end());
+	std::sort(
+		sorted.begin(), sorted.end(),
+		[](const std::pair<std::string, CrcKind> &a, const std::pair<std::string, CrcKind> &b) {
+			return a.second.count > b.second.count;
+		});
+
+	const size_t kMaxKinds = 20;
+	for (size_t i = 0; i < sorted.size() && i < kMaxKinds; i++) {
+		const CrcKind &k = sorted[i].second;
+		char first[32], last[32], when[96], every[48] = "";
+		struct tm t;
+		localtime_r(&k.first, &t);
+		strftime(first, sizeof(first), "%Y-%m-%d %H:%M:%S", &t);
+		localtime_r(&k.last, &t);
+		strftime(last, sizeof(last), "%Y-%m-%d %H:%M:%S", &t);
+		if (k.count == 1)
+			snprintf(when, sizeof(when), "at %s", first);
+		else
+			snprintf(when, sizeof(when), "first %s, last %s", first, last);
+		// average interval, only meaningful for errors that occur regularly
+		if (k.count >= 3) {
+			const double seconds = (double)duration / k.count;
+			if (seconds < 3600)
+				snprintf(every, sizeof(every), "; on average every %.1f min", seconds / 60);
+			else if (seconds < 86400)
+				snprintf(every, sizeof(every), "; on average every %.1f h", seconds / 3600);
+			else
+				snprintf(every, sizeof(every), "; on average every %.1f days", seconds / 86400);
+		}
+		print(log_warning, "SML CRC report %s: %s %lux %s%s; %s", name().c_str(), period, what,
+			  k.count, sorted[i].first.c_str(), every, when);
+	}
+	if (sorted.size() > kMaxKinds)
+		print(log_warning, "SML CRC report %s: %s: %zu more kinds not listed", name().c_str(),
+			  period, what, sorted.size() - kMaxKinds);
 }

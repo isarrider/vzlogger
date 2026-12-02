@@ -159,3 +159,42 @@ TEST(SmlRepair, corruption_outside_transaction_ids_is_never_masked) {
 		}
 	}
 }
+
+// Descriptions used for the monthly CRC report
+
+TEST(SmlRepair, describes_the_easymeter_transaction_id_repair) {
+	auto frame = from_hex(kBadFrame);
+	const auto received = frame;
+	size_t offset = 0;
+	ASSERT_EQ(SmlRepairResult::Repaired,
+			  sml_repair_transaction_id(frame.data(), frame.size(), &offset));
+	EXPECT_EQ(
+		"transaction ID of SML_PublicOpen.Res, last byte 3 too low",
+		sml_describe_transaction_id_repair(frame.data(), frame.size(), offset, received[offset]));
+}
+
+TEST(SmlRepair, describes_errors_that_are_not_repaired) {
+	const auto good = from_hex(kGoodFrame);
+	EXPECT_EQ("no CRC error", sml_describe_crc_error(good.data(), good.size()));
+
+	auto reading = good;
+	reading[kPowerValueByte] ^= 0x04;
+	EXPECT_EQ("message CRC mismatch in SML_GetList.Res",
+			  sml_describe_crc_error(reading.data(), reading.size()));
+
+	auto transport = good;
+	transport[transport.size() - 1] ^= 0x01;
+	EXPECT_EQ("transport CRC mismatch only, all messages intact",
+			  sml_describe_crc_error(transport.data(), transport.size()));
+
+	auto two = good;
+	two[kPowerValueByte] ^= 0x04;
+	two[0x30] ^= 0x01; // serverId of SML_PublicOpen.Res
+	EXPECT_EQ("message CRC mismatch in 2 messages (SML_PublicOpen.Res + SML_GetList.Res)",
+			  sml_describe_crc_error(two.data(), two.size()));
+
+	auto structure = good;
+	structure[0x3b] = 0x7f; // list header of message 2
+	EXPECT_EQ("frame structure not parseable (from message 2)",
+			  sml_describe_crc_error(structure.data(), structure.size()));
+}

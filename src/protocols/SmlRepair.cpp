@@ -20,6 +20,8 @@
 
 #include <sml/sml_crc16.h>
 
+#include <stdio.h>
+
 namespace {
 
 const size_t kStartLen = 8; // 1b 1b 1b 1b 01 01 01 01
@@ -133,6 +135,36 @@ bool parse_message(const unsigned char *frame, size_t end, size_t pos, Message *
 	return true;
 }
 
+// Name of an SML message by the tag of its body, e.g. 0x0701 -> "SML_GetList.Res".
+// The body is element 4 of the message: a list of 2 (72) starting with the tag (63 hi lo).
+std::string message_name(const unsigned char *frame, size_t end, const Message &m) {
+	size_t pos = m.tid_data + m.tid_len; // after the transaction ID
+	for (int i = 0; i < 2; i++)          // groupNo, abortOnError
+		if (!skip_element(frame, end, &pos))
+			return "unknown message";
+	if (pos + 4 > end || frame[pos] != 0x72 || frame[pos + 1] != 0x63)
+		return "unknown message";
+	const unsigned tag = (frame[pos + 2] << 8) | frame[pos + 3];
+	switch (tag) {
+	case 0x0100:
+		return "SML_PublicOpen.Req";
+	case 0x0101:
+		return "SML_PublicOpen.Res";
+	case 0x0200:
+		return "SML_PublicClose.Req";
+	case 0x0201:
+		return "SML_PublicClose.Res";
+	case 0x0700:
+		return "SML_GetList.Req";
+	case 0x0701:
+		return "SML_GetList.Res";
+	default:
+		char buf[32];
+		snprintf(buf, sizeof(buf), "message with tag 0x%04x", tag);
+		return buf;
+	}
+}
+
 } // namespace
 
 SmlRepairResult sml_repair_transaction_id(unsigned char *frame, size_t len, size_t *offset) {
@@ -233,4 +265,77 @@ SmlRepairResult sml_repair_transaction_id(unsigned char *frame, size_t len, size
 	if (offset)
 		*offset = first_changed;
 	return SmlRepairResult::Repaired;
+}
+
+std::string sml_describe_transaction_id_repair(const unsigned char *frame, size_t len,
+											   size_t offset, unsigned char received) {
+	if (len < kStartLen + kEndLen)
+		return "transaction ID";
+	// find the message whose transaction ID contains the offset
+	const size_t end = len - kEndLen;
+	size_t pos = kStartLen;
+	while (pos < end) {
+		if (frame[pos] == 0x00) {
+			pos++;
+			continue;
+		}
+		Message m;
+		size_t next;
+		if (!parse_message(frame, end, pos, &m, &next))
+			break;
+		if (offset >= m.tid_data && offset < m.tid_data + m.tid_len) {
+			// how the received byte was wrong: "3 too low", "1 too high", ...
+			const int diff = (signed char)(unsigned char)(frame[offset] - received);
+			char how[32];
+			if (diff > 0)
+				snprintf(how, sizeof(how), "%d too low", diff);
+			else
+				snprintf(how, sizeof(how), "%d too high", -diff);
+			const bool last = offset + 1 == m.tid_data + m.tid_len;
+			char which[32];
+			if (last)
+				snprintf(which, sizeof(which), "last byte");
+			else
+				snprintf(which, sizeof(which), "byte %zu of %zu", offset - m.tid_data + 1,
+						 m.tid_len);
+			return "transaction ID of " + message_name(frame, end, m) + ", " + which + " " + how;
+		}
+		pos = next;
+	}
+	return "transaction ID";
+}
+
+std::string sml_describe_crc_error(const unsigned char *frame, size_t len) {
+	if (len < kStartLen + kEndLen)
+		return "frame too short";
+	unsigned char *f = const_cast<unsigned char *>(frame); // the CRC functions are not const
+	if (transport_crc_ok(f, len))
+		return "no CRC error";
+
+	const size_t end = len - kEndLen;
+	size_t pos = kStartLen;
+	int index = 0, bad = 0;
+	std::string names;
+	while (pos < end) {
+		if (frame[pos] == 0x00) {
+			pos++;
+			continue;
+		}
+		index++;
+		Message m;
+		size_t next;
+		if (!parse_message(frame, end, pos, &m, &next))
+			return "frame structure not parseable (from message " + std::to_string(index) + ")";
+		if (!message_crc_ok(f, m)) {
+			if (bad++ > 0)
+				names += " + ";
+			names += message_name(frame, end, m);
+		}
+		pos = next;
+	}
+	if (bad == 0)
+		return "transport CRC mismatch only, all messages intact";
+	if (bad == 1)
+		return "message CRC mismatch in " + names;
+	return "message CRC mismatch in " + std::to_string(bad) + " messages (" + names + ")";
 }
