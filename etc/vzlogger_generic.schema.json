@@ -532,7 +532,7 @@
                         "repair_crc_errors": {
                             "type": "boolean",
                             "default": false,
-                            "description": "restore a corrupted transaction ID byte in SML frames (e.g. EasyMeter Q3A), readings are never changed; logs the number of repaired and not repairable frames once a month (log level warning)"
+                            "description": "restore a corrupted transaction ID byte in SML frames (e.g. EasyMeter Q3A), readings are never changed; logs a monthly report of repaired and not repairable CRC errors by kind (log level warning)"
                         }
                     },
                 "required": ["protocol", "device", "baudrate", "parity"]
@@ -584,7 +584,7 @@
                         "repair_crc_errors": {
                             "type": "boolean",
                             "default": false,
-                            "description": "restore a corrupted transaction ID byte in SML frames (e.g. EasyMeter Q3A), readings are never changed; logs the number of repaired and not repairable frames once a month (log level warning)"
+                            "description": "restore a corrupted transaction ID byte in SML frames (e.g. EasyMeter Q3A), readings are never changed; logs a monthly report of repaired and not repairable CRC errors by kind (log level warning)"
                         }
                     },
                 "required": ["protocol", "host", "baudrate", "parity"]
