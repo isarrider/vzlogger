@@ -53,6 +53,7 @@
 #include "Obis.hpp"
 #include "Options.hpp"
 #include "protocols/MeterSML.hpp"
+#include "protocols/SmlRepair.hpp"
 #include <VZException.hpp>
 
 #define SML_BUFFER_LEN 8096
@@ -106,6 +107,17 @@ MeterSML::MeterSML(std::list<Option> options)
 		/* using default value if not specified */
 		_dump_crc_errors = false;
 	}
+	try {
+		_repair_crc_errors = optlist.lookup_bool(options, "repair_crc_errors");
+	} catch (vz::OptionNotFoundException &e) {
+		/* using default value if not specified */
+		_repair_crc_errors = false;
+	}
+	_crc_repaired = 0;
+	_crc_not_repaired = 0;
+	_crc_month = -1;
+	_crc_since = 0;
+	_crc_full_month = false;
 
 	/* baudrate */
 	int baudrate = 9600; /* default to avoid compiler warning */
@@ -286,11 +298,34 @@ ssize_t MeterSML::read(std::vector<Reading> &rds, size_t n) {
 	}
 
 	// temporary workaround until libsml reports CRC errors, see _transport_crc_ok()
-	if (_dump_crc_errors && !_transport_crc_ok(buffer, bytes)) {
-		print(log_warning, "SML transport CRC mismatch, raw frame (%zu bytes):", name().c_str(),
-			  bytes);
-		_dump_frame(buffer, bytes);
+	if (_repair_crc_errors || _dump_crc_errors) {
+		bool crc_error = !_transport_crc_ok(buffer, bytes);
+
+		// Some meters send a wrong transaction ID byte while the readings are intact
+		// (e.g. EasyMeter Q3A, about every 10 minutes). Restore it, so that libsml
+		// parses the frame without dropping a message. Only counted here, the total
+		// is logged once a month by _crc_monthly_report().
+		if (crc_error && _repair_crc_errors) {
+			size_t offset = 0;
+			if (sml_repair_transaction_id(buffer, bytes, &offset) == SmlRepairResult::Repaired) {
+				_crc_repaired++;
+				crc_error = false;
+				print(log_debug, "SML frame repaired: transaction ID byte at offset 0x%zx",
+					  name().c_str(), offset);
+			} else {
+				_crc_not_repaired++;
+			}
+		}
+
+		// frames that are still bad: log them as hex if requested
+		if (crc_error && _dump_crc_errors) {
+			print(log_warning, "SML transport CRC mismatch, raw frame (%zu bytes):", name().c_str(),
+				  bytes);
+			_dump_frame(buffer, bytes);
+		}
 	}
+	if (_repair_crc_errors)
+		_crc_monthly_report();
 
 	/* parse SML file & stripping escape sequences */
 	file = sml_file_parse(buffer + 8, bytes - 16);
@@ -482,4 +517,45 @@ int MeterSML::_openDevice(struct termios *old_tio, speed_t baudrate) {
 	tcsetattr(fd, TCSANOW, &tio);
 
 	return fd;
+}
+
+/*
+ * Log how many frames were repaired and how many CRC errors could not be repaired,
+ * once a month: at the first frame after the month has changed (local time of the
+ * vzlogger host or container), covering the month that has just ended. The counters
+ * live in memory, so after a restart the first summary only covers the time since
+ * the start.
+ */
+void MeterSML::_crc_monthly_report() {
+	time_t now = time(NULL);
+	struct tm local;
+	localtime_r(&now, &local);
+	const int month = (local.tm_year + 1900) * 12 + local.tm_mon;
+
+	if (_crc_month < 0) { // first frame after start
+		_crc_month = month;
+		_crc_since = now;
+		return;
+	}
+	if (month == _crc_month)
+		return;
+
+	// the month has changed: report the one that has just ended
+	char period[64];
+	struct tm since;
+	localtime_r(&_crc_since, &since);
+	if (_crc_full_month) {
+		strftime(period, sizeof(period), "in %Y-%m", &since);
+	} else {
+		strftime(period, sizeof(period), "since start on %Y-%m-%d %H:%M", &since);
+	}
+	print(log_warning,
+		  "SML CRC errors %s: %lu repaired (corrupted transaction ID), %lu not repairable",
+		  name().c_str(), period, _crc_repaired, _crc_not_repaired);
+
+	_crc_repaired = 0;
+	_crc_not_repaired = 0;
+	_crc_month = month;
+	_crc_since = now;
+	_crc_full_month = true;
 }

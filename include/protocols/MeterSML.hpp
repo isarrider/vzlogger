@@ -67,8 +67,18 @@ class MeterSML : public vz::protocol::Protocol {
 	bool _use_local_time;
 	bool _dump_crc_errors; // temporary, until libsml reports CRC errors (libsml#147)
 
+	// "repair_crc_errors": restore a corrupted transaction ID byte, see SmlRepair.hpp,
+	// and log a summary of repaired and not repairable frames once a month
+	bool _repair_crc_errors;
+	unsigned long _crc_repaired;     // frames repaired in the current period
+	unsigned long _crc_not_repaired; // frames with a CRC error that could not be repaired
+	int _crc_month;                  // current month as year * 12 + month, -1 = not started
+	time_t _crc_since;               // start of the current period
+	bool _crc_full_month;            // false until the first month change after start
+
 	bool _transport_crc_ok(const unsigned char *buf, size_t len) const;
 	void _dump_frame(const unsigned char *buf, size_t len) const;
+	void _crc_monthly_report();
 
 	int _fd;                 /* file descriptor of port */
 	struct termios _old_tio; /* required to reset port */
