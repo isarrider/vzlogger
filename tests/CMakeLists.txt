@@ -29,10 +29,11 @@ set(test_libraries
 )
 
 if(SML_FOUND AND ENABLE_SML)
-    list(APPEND test_sources ../src/protocols/MeterSML.cpp)
+    list(APPEND test_sources ../src/protocols/MeterSML.cpp ../src/protocols/SmlRepair.cpp)
     list(APPEND test_libraries ${SML_LIBRARY})
 else(SML_FOUND AND ENABLE_SML)
-    list(REMOVE_ITEM test_sources ${CMAKE_CURRENT_SOURCE_DIR}/MeterSML.cpp)
+    list(REMOVE_ITEM test_sources ${CMAKE_CURRENT_SOURCE_DIR}/MeterSML.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/ut_SmlRepair.cpp)
 endif(SML_FOUND AND ENABLE_SML)
 
 if(OCR_SUPPORT)
