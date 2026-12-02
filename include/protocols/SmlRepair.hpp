@@ -28,6 +28,7 @@
 #define _SmlRepair_hpp_
 
 #include <stddef.h>
+#include <string>
 
 enum class SmlRepairResult {
 	NotNeeded,    // transport CRC is valid, nothing to do
@@ -48,5 +49,27 @@ enum class SmlRepairResult {
  */
 SmlRepairResult sml_repair_transaction_id(unsigned char *frame, size_t len,
 										  size_t *offset = nullptr);
+
+/**
+ * Describe a repair done by sml_repair_transaction_id(), for logging and for
+ * counting repairs of the same kind, e.g.
+ * "transaction ID of SML_PublicOpen.Res, last byte 3 too low".
+ * The byte values themselves are not part of the text, so all repairs of the
+ * same meter bug get the same description.
+ *
+ * @param frame    the repaired frame
+ * @param len      length of the frame in bytes
+ * @param offset   offset of the repaired byte, as returned by the repair
+ * @param received the byte at that offset as received, before the repair
+ */
+std::string sml_describe_transaction_id_repair(const unsigned char *frame, size_t len,
+											   size_t offset, unsigned char received);
+
+/**
+ * Describe a CRC error that could not be repaired, for logging and counting,
+ * e.g. "message CRC mismatch in SML_GetList.Res" or
+ * "transport CRC mismatch only, all messages intact".
+ */
+std::string sml_describe_crc_error(const unsigned char *frame, size_t len);
 
 #endif /* _SmlRepair_hpp_ */
