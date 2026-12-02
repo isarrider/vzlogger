@@ -141,24 +141,25 @@ SmlRepairResult sml_repair_transaction_id(unsigned char *frame, size_t len, size
 	if (transport_crc_ok(frame, len))
 		return SmlRepairResult::NotNeeded;
 
-	// find the one message with a bad CRC; give up on anything unexpected
+	// collect the messages; give up on anything unexpected
 	const size_t end = len - kEndLen;
+	const int kMaxMessages = 16;
+	Message messages[kMaxMessages];
+	int count = 0, bad = -1, bad_count = 0;
 	size_t pos = kStartLen;
-	Message bad{};
-	int bad_count = 0;
 	while (pos < end) {
 		if (frame[pos] == 0x00) { // padding before the end sequence
 			pos++;
 			continue;
 		}
-		Message m;
 		size_t next;
-		if (!parse_message(frame, end, pos, &m, &next))
+		if (count == kMaxMessages || !parse_message(frame, end, pos, &messages[count], &next))
 			return SmlRepairResult::NotRepairable;
-		if (!message_crc_ok(frame, m)) {
-			bad = m;
+		if (!message_crc_ok(frame, messages[count])) {
+			bad = count;
 			bad_count++;
 		}
+		count++;
 		pos = next;
 	}
 	// exactly one corrupted message, otherwise the error is somewhere else
@@ -166,31 +167,70 @@ SmlRepairResult sml_repair_transaction_id(unsigned char *frame, size_t len, size
 	if (bad_count != 1)
 		return SmlRepairResult::NotRepairable;
 
-	// Try every value for every byte of the transaction ID. A candidate must
-	// make the message CRC AND the transport CRC valid. Accept only if exactly
-	// one such candidate exists.
-	size_t found_pos = 0;
-	unsigned char found_value = 0;
-	int candidates = 0;
-	for (size_t i = bad.tid_data; i < bad.tid_data + bad.tid_len; i++) {
-		const unsigned char original = frame[i];
-		for (unsigned v = 0; v < 256; v++) {
-			if (v == original)
-				continue;
-			frame[i] = (unsigned char)v;
-			if (message_crc_ok(frame, bad) && transport_crc_ok(frame, len)) {
-				found_pos = i;
-				found_value = (unsigned char)v;
-				candidates++;
-			}
-		}
-		frame[i] = original;
-	}
-	if (candidates != 1)
+	// The transaction IDs of the messages in a frame count up by one (seen on
+	// EasyMeter and EMH meters), so the correct ID of the bad message can be
+	// predicted from its neighbours: previous + 1 and/or next - 1. If both
+	// neighbours exist, they must agree.
+	//
+	// Searching for any byte value that makes the CRC match would NOT be safe:
+	// a change that makes the message CRC valid also makes the transport CRC
+	// valid (the transport CRC covers the message together with its CRC), so
+	// that is effectively one 16-bit check. Among the 2550 possible single-byte
+	// changes of a 10-byte ID, one matches by chance in about 4% of all frames
+	// with a corrupted reading, which would make libsml accept that reading.
+	// With a predicted ID, a frame whose ID was not corrupted is never changed.
+	const Message &m = messages[bad];
+	unsigned char predicted[32];
+	bool have_prediction = false;
+	if (m.tid_len > sizeof(predicted))
 		return SmlRepairResult::NotRepairable;
+	const int neighbours[2] = {bad - 1, bad + 1};
+	for (int neighbour : neighbours) {
+		if (neighbour < 0 || neighbour >= count)
+			continue;
+		const Message &n = messages[neighbour];
+		if (n.tid_len != m.tid_len)
+			return SmlRepairResult::NotRepairable;
+		// neighbour's ID +1 (previous message) or -1 (next message), big-endian
+		unsigned char id[32];
+		for (size_t i = 0; i < n.tid_len; i++)
+			id[i] = frame[n.tid_data + i];
+		const bool add = neighbour < bad;
+		for (size_t i = n.tid_len; i-- > 0;) {
+			if (add ? ++id[i] != 0x00 : id[i]-- != 0x00)
+				break; // no carry/borrow into the next byte
+		}
+		if (have_prediction) {
+			for (size_t i = 0; i < m.tid_len; i++)
+				if (predicted[i] != id[i])
+					return SmlRepairResult::NotRepairable; // neighbours disagree
+		} else {
+			for (size_t i = 0; i < m.tid_len; i++)
+				predicted[i] = id[i];
+			have_prediction = true;
+		}
+	}
+	if (!have_prediction)
+		return SmlRepairResult::NotRepairable; // a single message, nothing to compare
 
-	frame[found_pos] = found_value;
+	// apply the prediction; it must change something and make all CRCs valid
+	unsigned char received[32];
+	size_t first_changed = 0;
+	int changed = 0;
+	for (size_t i = 0; i < m.tid_len; i++) {
+		received[i] = frame[m.tid_data + i];
+		if (received[i] != predicted[i]) {
+			if (changed++ == 0)
+				first_changed = m.tid_data + i;
+			frame[m.tid_data + i] = predicted[i];
+		}
+	}
+	if (changed == 0 || !message_crc_ok(frame, m) || !transport_crc_ok(frame, len)) {
+		for (size_t i = 0; i < m.tid_len; i++) // undo
+			frame[m.tid_data + i] = received[i];
+		return SmlRepairResult::NotRepairable;
+	}
 	if (offset)
-		*offset = found_pos;
+		*offset = first_changed;
 	return SmlRepairResult::Repaired;
 }
