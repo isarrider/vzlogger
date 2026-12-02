@@ -137,3 +137,25 @@ TEST(SmlRepair, short_frame_is_not_repairable) {
 	EXPECT_EQ(SmlRepairResult::NotRepairable,
 			  sml_repair_transaction_id(frame.data(), frame.size()));
 }
+
+// Regression test: a corrupted byte outside the transaction IDs (e.g. in a reading)
+// must never be "repaired" by changing a transaction ID until the CRC matches,
+// which would make libsml accept the corrupted reading. Every byte value at every
+// position between the escape sequences is tried.
+TEST(SmlRepair, corruption_outside_transaction_ids_is_never_masked) {
+	const auto good = from_hex(kGoodFrame);
+	for (size_t i = 8; i < good.size() - 8; i++) {
+		for (unsigned v = 0; v < 256; v++) {
+			if (v == good[i])
+				continue;
+			auto frame = good;
+			frame[i] = (unsigned char)v;
+			const auto corrupted = frame;
+			const auto r = sml_repair_transaction_id(frame.data(), frame.size());
+			if (r == SmlRepairResult::Repaired)
+				ASSERT_EQ(good, frame) << "offset 0x" << std::hex << i << " value " << v;
+			else
+				ASSERT_EQ(corrupted, frame) << "offset 0x" << std::hex << i << " value " << v;
+		}
+	}
+}
