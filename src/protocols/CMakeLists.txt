@@ -3,7 +3,7 @@
 # SML support
 #####################################################################
 if( SML_SUPPORT )
-  set(sml_srcs MeterSML.cpp)
+  set(sml_srcs MeterSML.cpp SmlRepair.cpp ../../include/protocols/SmlRepair.hpp)
 else( SML_SUPPORT )
   set(sml_srcs "")
 endif( SML_SUPPORT )
