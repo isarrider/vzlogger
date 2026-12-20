@@ -528,11 +528,6 @@
                             "type": "boolean",
                             "default": false,
                             "description": "check the transport CRC of each SML frame and log frames with a mismatch as hex (log level warning)"
-                        },
-                        "repair_crc_errors": {
-                            "type": "boolean",
-                            "default": false,
-                            "description": "restore a corrupted transaction ID byte in SML frames (e.g. EasyMeter Q3A), readings are never changed; logs a monthly report of repaired and not repairable CRC errors by kind (log level warning)"
                         }
                     },
                 "required": ["protocol", "device", "baudrate", "parity"]
@@ -580,11 +575,6 @@
                             "type": "boolean",
                             "default": false,
                             "description": "check the transport CRC of each SML frame and log frames with a mismatch as hex (log level warning)"
-                        },
-                        "repair_crc_errors": {
-                            "type": "boolean",
-                            "default": false,
-                            "description": "restore a corrupted transaction ID byte in SML frames (e.g. EasyMeter Q3A), readings are never changed; logs a monthly report of repaired and not repairable CRC errors by kind (log level warning)"
                         }
                     },
                 "required": ["protocol", "host", "baudrate", "parity"]
