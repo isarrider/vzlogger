@@ -35,8 +35,7 @@
 
 #include <termios.h>
 
-#include <map>
-#include <string>
+#include <vector>
 
 #include "Obis.hpp"
 #include <protocols/Protocol.hpp>
@@ -70,28 +69,21 @@ class MeterSML : public vz::protocol::Protocol {
 	bool _use_local_time;
 	bool _dump_crc_errors; // temporary, until libsml reports CRC errors (libsml#147)
 
-	// CRC errors are always checked (see SmlRepair.hpp) and reported once a month,
-	// only if there were any. Frames whose only corrupted part is an unused message
-	// (e.g. EasyMeter Q3A: transaction ID of SML_PublicOpen.Res) are parsed without it.
-	unsigned long _crc_frames; // frames read in the current period
-	unsigned long _crc_errors; // frames with a CRC error in the current period
-	int _crc_month;            // current month as year * 12 + month, -1 = not started
-	time_t _crc_since;         // start of the current period
-	bool _crc_full_month;      // false until the first month change after start
+	// Frames fixed per known meter bug since _known_bugs_since, see "Known meter bugs"
+	// in MeterSML.cpp; reported once a month by _report_known_bugs().
+	std::vector<unsigned long> _known_bug_count;
+	time_t _known_bugs_since;
+	int _known_bugs_month; // year * 12 + month of _known_bugs_since
 
-	// CRC errors of one kind in the current period, for the monthly report
-	struct CrcKind {
-		unsigned long count = 0;
-		time_t first = 0; // time of the first and the last occurrence
-		time_t last = 0;
-	};
-	// key: SmlCrcCheck::description
-	std::map<std::string, CrcKind> _crc_kinds;
-	void _crc_count(const std::string &kind);
-
-	bool _transport_crc_ok(const unsigned char *buf, size_t len) const;
+	static bool _transport_crc_ok(const unsigned char *buf, size_t len);
 	void _dump_frame(const unsigned char *buf, size_t len) const;
-	void _crc_monthly_report();
+	void _report_known_bugs();
+
+  public:
+	// Fix a frame whose transport CRC is wrong because of a known meter bug.
+	// Returns the bug's index in the table, or -1 (frame unchanged) if none matches.
+	static int fix_known_bug(unsigned char *frame, size_t len);
+	static const char *known_bug_text(int bug);
 
 	int _fd;                 /* file descriptor of port */
 	struct termios _old_tio; /* required to reset port */
