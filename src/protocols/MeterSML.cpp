@@ -33,6 +33,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 
 /* serial port */
@@ -56,6 +57,100 @@
 #include <VZException.hpp>
 
 #define SML_BUFFER_LEN 8096
+
+/*
+ * Known meter bugs
+ * ================
+ * Some meters send frames with a wrong CRC although the readings in them are correct.
+ * libsml would drop the affected message and log "crc mismatch, dropping message" each
+ * time. For every bug listed here, the frame is fixed before parsing, so libsml parses
+ * it without errors. Fixed frames are counted, and once a month one warning line per
+ * bug says how many there were (only if the bug was seen), see _report_known_bugs().
+ * No configuration is needed: a fix only applies to frames that already have a CRC
+ * error and match the bug exactly.
+ *
+ * Rules for a fix, so it can never hide a corrupted reading:
+ *  - it only changes bytes outside the SML_GetList.Res that holds the readings; libsml
+ *    still checks the CRC of that message itself and drops it if it is corrupted
+ *  - the transport CRC must be valid after the fix; otherwise the frame is restored
+ *    and handled like any other CRC error (libsml logs it, dump_crc_errors dumps it)
+ *
+ * To add a meter: add an entry to kKnownBugs. Frames from that meter that show the
+ * bug will then be fixed and reported like the EasyMeter below.
+ */
+namespace {
+struct KnownSmlBug {
+	const char *text;       // for the monthly report
+	unsigned char start[5]; // first bytes of the frame after the start sequence (offset 8)
+	size_t offset;          // offset of the byte the meter sends wrong
+	unsigned char add;      // value to add to that byte to get the correct one
+};
+
+const KnownSmlBug kKnownBugs[] = {
+	// EasyMeter Q3A (server ID "ESY", extended data set after PIN entry): about every
+	// 10 minutes the last byte of the SML_PublicOpen.Res transaction ID is sent 3 too
+	// low, while both CRCs were calculated over the correct value. vzlogger doesn't use
+	// the open message; the readings in the same frame are intact. The frame starts with
+	// 76 (list of 6 = SML message) 0b (transaction ID of 10 bytes) "ESY", so the last
+	// ID byte is at offset 8 + 1 + 1 + 9 = 0x13. If that byte had wrapped around, the
+	// byte before would differ too; then the CRC stays wrong and nothing is changed.
+	// See README, "Finding: EasyMeter Q3A sends a wrong transaction ID every 10 minutes".
+	{"EasyMeter Q3A sent the transaction ID of SML_PublicOpen.Res 3 too low",
+	 {0x76, 0x0b, 'E', 'S', 'Y'},
+	 0x13,
+	 3},
+};
+const int kKnownBugCount = sizeof(kKnownBugs) / sizeof(kKnownBugs[0]);
+} // namespace
+
+int MeterSML::fix_known_bug(unsigned char *frame, size_t len) {
+	for (int i = 0; i < kKnownBugCount; i++) {
+		const KnownSmlBug &bug = kKnownBugs[i];
+		if (len < 16 || bug.offset >= len - 8 ||
+			memcmp(frame + 8, bug.start, sizeof(bug.start)) != 0)
+			continue;
+		frame[bug.offset] += bug.add;
+		if (_transport_crc_ok(frame, len))
+			return i;
+		frame[bug.offset] -= bug.add; // not this bug: restore the frame as received
+	}
+	return -1;
+}
+
+const char *MeterSML::known_bug_text(int bug) {
+	return bug >= 0 && bug < kKnownBugCount ? kKnownBugs[bug].text : "";
+}
+
+/*
+ * Once a month, at the first frame after the month has changed (local time of the
+ * vzlogger host or container), log one line per known bug that was seen, e.g.
+ *   SML: 4464 frames fixed since 2026-12-01 00:00: EasyMeter Q3A sent the transaction
+ *   ID of SML_PublicOpen.Res 3 too low (readings intact, no data lost)
+ * Nothing is logged for a month without known bugs. The counters live in memory, so
+ * after a restart the first line starts at the time of the restart.
+ */
+void MeterSML::_report_known_bugs() {
+	const time_t now = time(NULL);
+	struct tm t;
+	localtime_r(&now, &t);
+	const int month = (t.tm_year + 1900) * 12 + t.tm_mon;
+	if (month == _known_bugs_month)
+		return;
+
+	if (_known_bugs_month >= 0) { // not at the first frame after start
+		char since[32];
+		localtime_r(&_known_bugs_since, &t);
+		strftime(since, sizeof(since), "%Y-%m-%d %H:%M", &t);
+		for (int i = 0; i < kKnownBugCount; i++)
+			if (_known_bug_count[i] > 0)
+				print(log_warning,
+					  "SML: %lu frames fixed since %s: %s (readings intact, no data lost)",
+					  name().c_str(), _known_bug_count[i], since, kKnownBugs[i].text);
+	}
+	_known_bug_count.assign(kKnownBugCount, 0);
+	_known_bugs_since = now;
+	_known_bugs_month = month;
+}
 
 MeterSML::MeterSML(std::list<Option> options)
 	: Protocol("sml"), _host(""), _device(""), BUFFER_LEN(SML_BUFFER_LEN) {
@@ -106,6 +201,9 @@ MeterSML::MeterSML(std::list<Option> options)
 		/* using default value if not specified */
 		_dump_crc_errors = false;
 	}
+	_known_bug_count.assign(kKnownBugCount, 0);
+	_known_bugs_since = 0;
+	_known_bugs_month = -1;
 
 	/* baudrate */
 	int baudrate = 9600; /* default to avoid compiler warning */
@@ -286,11 +384,19 @@ ssize_t MeterSML::read(std::vector<Reading> &rds, size_t n) {
 	}
 
 	// temporary workaround until libsml reports CRC errors, see _transport_crc_ok()
-	if (_dump_crc_errors && !_transport_crc_ok(buffer, bytes)) {
-		print(log_warning, "SML transport CRC mismatch, raw frame (%zu bytes):", name().c_str(),
-			  bytes);
-		_dump_frame(buffer, bytes);
+	if (!_transport_crc_ok(buffer, bytes)) {
+		const int bug = fix_known_bug(buffer, bytes);
+		if (bug >= 0) {
+			// fixed, libsml will parse it without errors; counted for the monthly report
+			_known_bug_count[bug]++;
+		} else if (_dump_crc_errors) {
+			// unknown CRC error: libsml drops the corrupted message(s) and logs them
+			print(log_warning, "SML transport CRC mismatch, raw frame (%zu bytes):", name().c_str(),
+				  bytes);
+			_dump_frame(buffer, bytes);
+		}
 	}
+	_report_known_bugs();
 
 	/* parse SML file & stripping escape sequences */
 	file = sml_file_parse(buffer + 8, bytes - 16);
@@ -332,7 +438,7 @@ ssize_t MeterSML::read(std::vector<Reading> &rds, size_t n) {
  * vzlogger reads SML frames itself instead of using the sml_transport API
  * (see volkszaehler/libsml#147).
  */
-bool MeterSML::_transport_crc_ok(const unsigned char *buf, size_t len) const {
+bool MeterSML::_transport_crc_ok(const unsigned char *buf, size_t len) {
 	if (len < 16)
 		return false;
 	u16 crc = (u16)((buf[len - 2] << 8) | buf[len - 1]);

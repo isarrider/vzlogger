@@ -17,7 +17,7 @@ elseif( OMS_SUPPORT )
 endif( OMS_SUPPORT )
 
 if(SML_FOUND)
-    set(mock_sml_sources ../../src/protocols/MeterSML.cpp ../../src/protocols/SmlRepair.cpp)
+    set(mock_sml_sources ../../src/protocols/MeterSML.cpp)
 elseif(SML_FOUND)
     set(mock_sml_sources "")
 endif(SML_FOUND)
