@@ -138,6 +138,23 @@ The fix went through several versions in this fork; each was replaced for the re
 | Unknown CRC errors in the monthly report | – | 🟢 per kind | 🟢 per kind | 🔴 no | 🟢 one total |
 | Code compared to before #25 | – | ~+700 | ~+1,000 | ~+105 | ~+150 |
 
+#### Tests
+
+Done for [#32](https://github.com/isarrider/vzlogger/pull/32) on 30 real frames from an EasyMeter Q3A (5 good ones and the 25 dumped frames with the bug). Every corrupted frame went through the same steps as `MeterSML::read()`, and its readings were compared with the original frame and with a plain libsml parse:
+
+| Test | Cases | Result |
+|---|---|---|
+| The EasyMeter bug itself | 30 | 🟢 all fixed, only byte `0x13` changed |
+| Every single-byte corruption at every position | 4,031,550 | 🟢 no wrong reading added by the fix; 0 counted as the bug (151 before #32) |
+| Byte `0x13`, all 255 wrong values | 7,650 | 🟢 only the value 3 too low is fixed |
+| The bug plus noise elsewhere in the same frame | 300,000 | 🟢 byte `0x13` always correct afterwards |
+| 2–8 random bytes, scattered and in bursts | 600,000 | 🟢 no wrong reading added; 0 counted as the bug (16 before #32) |
+| One lost or one extra byte | 30,720 | 🟢 0 counted as the bug |
+| Truncated frames (every length), ID wrap-around, with AddressSanitizer and UBSan | 555 | 🟢 clean |
+| Frame changed although not fixed | all of the above | 🟢 0 |
+
+End to end, vzlogger read the frames through a pty with the clock moved by `faketime`, and the expected monthly lines were checked exactly: across a month change, only good frames (no line), only noise, `dump_crc_errors` (only unknown errors dumped), the first frame after start being a bug frame, a restart in the middle of a month, three month changes in a row, and vzlogger itself under AddressSanitizer/UBSan. With VictoriaMetrics behind the InfluxDB API, 3,000 frames gave 2,909 of 2,909 expected values on both channels; the 91 frames with noise in the readings gave none, as they should. The test scripts are not part of the repository.
+
 Installation
 ---------------
 To install, follow the detailed installation instructions at http://wiki.volkszaehler.org/software/controller/vzlogger/installation_cpp-version
