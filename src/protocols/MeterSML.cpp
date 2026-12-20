@@ -126,7 +126,10 @@ const char *MeterSML::known_bug_text(int bug) {
  * vzlogger host or container), log one line per known bug that was seen, e.g.
  *   SML: 4464 frames fixed since 2026-12-01 00:00: EasyMeter Q3A sent the transaction
  *   ID of SML_PublicOpen.Res 3 too low (readings intact, no data lost)
- * Nothing is logged for a month without known bugs. The counters live in memory, so
+ * and one line for all other CRC errors, if there were any, e.g.
+ *   SML: 3 frames with unknown CRC errors since 2026-12-01 00:00 (corrupted messages
+ *   dropped by libsml, readings may be lost)
+ * Nothing is logged for a month without CRC errors. The counters live in memory, so
  * after a restart the first line starts at the time of the restart.
  */
 void MeterSML::_report_known_bugs() {
@@ -146,8 +149,16 @@ void MeterSML::_report_known_bugs() {
 				print(log_warning,
 					  "SML: %lu frames fixed since %s: %s (readings intact, no data lost)",
 					  name().c_str(), _known_bug_count[i], since, kKnownBugs[i].text);
+		// all other CRC errors, e.g. noise on the optical link; libsml has logged each one
+		// and dropped the corrupted messages, which can include readings
+		if (_unknown_crc_count > 0)
+			print(log_warning,
+				  "SML: %lu frames with unknown CRC errors since %s (corrupted messages "
+				  "dropped by libsml, readings may be lost)",
+				  name().c_str(), _unknown_crc_count, since);
 	}
 	_known_bug_count.assign(kKnownBugCount, 0);
+	_unknown_crc_count = 0;
 	_known_bugs_since = now;
 	_known_bugs_month = month;
 }
@@ -202,6 +213,7 @@ MeterSML::MeterSML(std::list<Option> options)
 		_dump_crc_errors = false;
 	}
 	_known_bug_count.assign(kKnownBugCount, 0);
+	_unknown_crc_count = 0;
 	_known_bugs_since = 0;
 	_known_bugs_month = -1;
 
@@ -389,11 +401,15 @@ ssize_t MeterSML::read(std::vector<Reading> &rds, size_t n) {
 		if (bug >= 0) {
 			// fixed, libsml will parse it without errors; counted for the monthly report
 			_known_bug_count[bug]++;
-		} else if (_dump_crc_errors) {
-			// unknown CRC error: libsml drops the corrupted message(s) and logs them
-			print(log_warning, "SML transport CRC mismatch, raw frame (%zu bytes):", name().c_str(),
-				  bytes);
-			_dump_frame(buffer, bytes);
+		} else {
+			// unknown CRC error: libsml drops the corrupted message(s) and logs them;
+			// counted for the monthly report as well
+			_unknown_crc_count++;
+			if (_dump_crc_errors) {
+				print(log_warning,
+					  "SML transport CRC mismatch, raw frame (%zu bytes):", name().c_str(), bytes);
+				_dump_frame(buffer, bytes);
+			}
 		}
 	}
 	_report_known_bugs();
