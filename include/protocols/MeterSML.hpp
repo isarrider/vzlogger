@@ -72,6 +72,7 @@ class MeterSML : public vz::protocol::Protocol {
 	// Frames fixed per known meter bug since _known_bugs_since, see "Known meter bugs"
 	// in MeterSML.cpp; reported once a month by _report_known_bugs().
 	std::vector<unsigned long> _known_bug_count;
+	unsigned long _unknown_crc_count; // frames with any other CRC error
 	time_t _known_bugs_since;
 	int _known_bugs_month; // year * 12 + month of _known_bugs_since
 
