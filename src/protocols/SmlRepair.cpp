@@ -339,3 +339,74 @@ std::string sml_describe_crc_error(const unsigned char *frame, size_t len) {
 		return "message CRC mismatch in " + names;
 	return "message CRC mismatch in " + std::to_string(bad) + " messages (" + names + ")";
 }
+
+SmlCrcCheck sml_check_crc_error(const unsigned char *frame, size_t len) {
+	SmlCrcCheck check;
+	if (len < kStartLen + kEndLen) {
+		check.description = "frame too short: readings may be lost";
+		return check;
+	}
+
+	// The prediction is tried on a copy, so the frame itself is never changed.
+	std::vector<unsigned char> copy(frame, frame + len);
+	size_t offset = 0;
+	if (sml_repair_transaction_id(copy.data(), len, &offset) != SmlRepairResult::Repaired) {
+		// any other CRC error: tell whether the readings were affected
+		check.description = sml_describe_crc_error(frame, len);
+		if (check.description.find("not parseable") != std::string::npos ||
+			check.description.find("too short") != std::string::npos)
+			check.description += ": readings may be lost";
+		else if (check.description.find("SML_GetList.Res") != std::string::npos)
+			check.description += ": readings of these frames dropped by libsml";
+		else {
+			check.readings_intact = true;
+			check.description += ": readings intact";
+		}
+		return check;
+	}
+	check.transaction_id = true;
+	const std::string what =
+		sml_describe_transaction_id_repair(copy.data(), len, offset, frame[offset]);
+
+	// find the corrupted message, and whether it is the first or the last one
+	const size_t end = len - kEndLen;
+	size_t pos = kStartLen, start = 0, next_of_bad = 0;
+	int index = 0, bad_index = -1, count = 0;
+	std::string name;
+	while (pos < end) {
+		if (frame[pos] == 0x00) { // padding before the end sequence
+			pos++;
+			continue;
+		}
+		Message m;
+		size_t next;
+		if (!parse_message(copy.data(), end, pos, &m, &next))
+			break;
+		if (offset >= m.tid_data && offset < m.tid_data + m.tid_len) {
+			bad_index = index;
+			start = pos;
+			next_of_bad = next;
+			name = message_name(copy.data(), end, m);
+		}
+		index++;
+		count++;
+		pos = next;
+	}
+
+	// SML_PublicOpen.Res and SML_PublicClose.Res only carry session data that vzlogger
+	// does not use. If one of them is the corrupted message and it is the first or the
+	// last one, the caller can parse the frame without it: libsml then sees only valid
+	// messages and has nothing to drop or to log.
+	const bool first = bad_index == 0 && name == "SML_PublicOpen.Res";
+	const bool last = bad_index == count - 1 && name == "SML_PublicClose.Res";
+	if (first || last) {
+		check.skip_start = start;
+		check.skip_len = next_of_bad - start;
+	}
+	check.readings_intact = name != "SML_GetList.Res";
+	if (!check.readings_intact)
+		check.description = what + ": readings of these frames dropped by libsml";
+	else
+		check.description = what + ": readings intact, no data lost";
+	return check;
+}

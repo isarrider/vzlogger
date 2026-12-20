@@ -1,5 +1,5 @@
 /**
- * Repair of SML frames with a corrupted transaction ID
+ * Check of SML frames with a CRC error, e.g. a corrupted transaction ID
  *
  * Some meters send a wrong byte in the transaction ID of an SML message while
  * the message CRC and the transport CRC were calculated over the correct ID.
@@ -8,10 +8,14 @@
  * SML_GetList.Res of the same frame are intact.
  *
  * libsml drops such a message and logs "crc mismatch, dropping message". The
- * readings are not affected, but the log fills up. sml_repair_transaction_id()
- * restores the original byte, so libsml parses the frame without errors.
+ * readings are not affected, but the log fills up. sml_check_crc_error() finds
+ * out whether only the transaction ID is wrong; MeterSML then parses the frame
+ * without that message if vzlogger does not need it (open or close message),
+ * so libsml stays quiet. The received frame is never changed: the restored ID
+ * from sml_repair_transaction_id() is only used on a copy, to prove with both
+ * CRCs that the transaction ID was the only corrupted part.
  *
- * Only the transaction ID is ever changed. The transaction IDs of the messages
+ * In the copy, only the transaction ID is ever changed. The transaction IDs of the messages
  * in a frame count up by one, so the correct ID is predicted from the
  * neighbouring messages (previous + 1, next - 1). A repair is accepted only if
  * exactly one message has a bad CRC, its neighbours agree on the prediction, and
@@ -29,6 +33,7 @@
 
 #include <stddef.h>
 #include <string>
+#include <vector>
 
 enum class SmlRepairResult {
 	NotNeeded,    // transport CRC is valid, nothing to do
@@ -71,5 +76,30 @@ std::string sml_describe_transaction_id_repair(const unsigned char *frame, size_
  * "transport CRC mismatch only, all messages intact".
  */
 std::string sml_describe_crc_error(const unsigned char *frame, size_t len);
+
+/**
+ * Result of sml_check_crc_error(), for a frame whose transport CRC does not match.
+ */
+struct SmlCrcCheck {
+	// The error is a corrupted transaction ID (verified with the predicted ID as in
+	// sml_repair_transaction_id(), on a copy of the frame).
+	bool transaction_id = false;
+	// Byte range of the corrupted message if vzlogger does not need it
+	// (SML_PublicOpen.Res as first or SML_PublicClose.Res as last message), so the
+	// caller can leave it out when parsing; skip_len == 0 otherwise.
+	size_t skip_start = 0;
+	size_t skip_len = 0;
+	// The readings in SML_GetList.Res are unaffected.
+	bool readings_intact = false;
+	// For the monthly report, e.g. "transaction ID of SML_PublicOpen.Res,
+	// last byte 3 too low: readings intact, no data lost"
+	std::string description;
+};
+
+/**
+ * Find out what is wrong with a frame whose transport CRC does not match.
+ * The frame is not changed.
+ */
+SmlCrcCheck sml_check_crc_error(const unsigned char *frame, size_t len);
 
 #endif /* _SmlRepair_hpp_ */
