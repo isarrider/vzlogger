@@ -198,3 +198,93 @@ TEST(SmlRepair, describes_errors_that_are_not_repaired) {
 	EXPECT_EQ("frame structure not parseable (from message 2)",
 			  sml_describe_crc_error(structure.data(), structure.size()));
 }
+
+// sml_check_crc_error(): what vzlogger does with a frame whose transport CRC fails
+
+TEST(SmlRepair, check_easymeter_frame_is_skippable_and_not_changed) {
+	const auto frame = from_hex(kBadFrame);
+	const auto received = frame;
+	const SmlCrcCheck check = sml_check_crc_error(frame.data(), frame.size());
+	EXPECT_EQ(received, frame); // never changed
+	EXPECT_TRUE(check.transaction_id);
+	EXPECT_TRUE(check.readings_intact);
+	EXPECT_EQ(8u, check.skip_start); // SML_PublicOpen.Res is the first message
+	EXPECT_GT(check.skip_len, 0u);
+	EXPECT_EQ("transaction ID of SML_PublicOpen.Res, last byte 3 too low: readings intact, no "
+			  "data lost",
+			  check.description);
+}
+
+TEST(SmlRepair, parsing_without_the_skipped_message_gives_all_readings_quietly) {
+	auto frame = from_hex(kBadFrame);
+	const SmlCrcCheck check = sml_check_crc_error(frame.data(), frame.size());
+	ASSERT_GT(check.skip_len, 0u);
+
+	// as MeterSML::read() does: start parsing after the skipped first message
+	testing::internal::CaptureStderr();
+	sml_file *file =
+		sml_file_parse(frame.data() + 8 + check.skip_len, frame.size() - 16 - check.skip_len);
+	const std::string err = testing::internal::GetCapturedStderr();
+	ASSERT_EQ(2, file->messages_len);
+	EXPECT_EQ(SML_MESSAGE_GET_LIST_RESPONSE, *file->messages[0]->message_body->tag);
+	EXPECT_EQ(SML_MESSAGE_CLOSE_RESPONSE, *file->messages[1]->message_body->tag);
+	sml_file_free(file);
+	EXPECT_EQ("", err); // libsml has nothing to drop or log
+
+	// for comparison: the whole frame makes libsml drop and log the open message
+	testing::internal::CaptureStderr();
+	file = sml_file_parse(frame.data() + 8, frame.size() - 16);
+	const std::string err_whole = testing::internal::GetCapturedStderr();
+	EXPECT_EQ(2, file->messages_len);
+	sml_file_free(file);
+	EXPECT_NE(std::string::npos, err_whole.find("crc mismatch"));
+}
+
+TEST(SmlRepair, check_corrupted_reading_is_not_skipped) {
+	auto frame = from_hex(kGoodFrame);
+	frame[kPowerValueByte] ^= 0x04;
+	const auto received = frame;
+	const SmlCrcCheck check = sml_check_crc_error(frame.data(), frame.size());
+	EXPECT_EQ(received, frame);
+	EXPECT_FALSE(check.transaction_id);
+	EXPECT_FALSE(check.readings_intact);
+	EXPECT_EQ(0u, check.skip_len);
+	EXPECT_EQ("message CRC mismatch in SML_GetList.Res: readings of these frames dropped by "
+			  "libsml",
+			  check.description);
+}
+
+TEST(SmlRepair, check_corrupted_close_message_id_is_skippable) {
+	auto frame = from_hex(kGoodFrame);
+	// last byte of the SML_PublicClose.Res transaction ID (message 3)
+	size_t close_tid_last = 0;
+	for (size_t i = frame.size() - 8; i-- > 8;)
+		if (frame[i] == 0x76 && frame[i + 1] == 0x0b) { // list of 6, transaction ID of 10
+			close_tid_last = i + 11;
+			break;
+		}
+	ASSERT_GT(close_tid_last, 0u);
+	frame[close_tid_last] -= 1;
+	const SmlCrcCheck check = sml_check_crc_error(frame.data(), frame.size());
+	EXPECT_TRUE(check.transaction_id);
+	EXPECT_TRUE(check.readings_intact);
+	EXPECT_GT(check.skip_len, 0u);
+	EXPECT_EQ(close_tid_last - 11, check.skip_start);
+
+	// parsing up to the start of the close message: open + GetList, quietly
+	testing::internal::CaptureStderr();
+	sml_file *file = sml_file_parse(frame.data() + 8, check.skip_start - 8);
+	const std::string err = testing::internal::GetCapturedStderr();
+	EXPECT_EQ(2, file->messages_len);
+	sml_file_free(file);
+	EXPECT_EQ("", err);
+}
+
+TEST(SmlRepair, check_corrupted_getlist_id_is_not_skipped) {
+	auto frame = from_hex(kGoodFrame);
+	frame[0x46] += 1; // last byte of the SML_GetList.Res transaction ID (message at 0x3b)
+	const SmlCrcCheck check = sml_check_crc_error(frame.data(), frame.size());
+	EXPECT_TRUE(check.transaction_id);
+	EXPECT_FALSE(check.readings_intact); // libsml drops the whole GetList.Res
+	EXPECT_EQ(0u, check.skip_len);
+}
