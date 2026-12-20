@@ -155,6 +155,16 @@ Done for [#32](https://github.com/isarrider/vzlogger/pull/32) on 30 real frames 
 
 End to end, vzlogger read the frames through a pty with the clock moved by `faketime`, and the expected monthly lines were checked exactly: across a month change, only good frames (no line), only noise, `dump_crc_errors` (only unknown errors dumped), the first frame after start being a bug frame, a restart in the middle of a month, three month changes in a row, and vzlogger itself under AddressSanitizer/UBSan. With VictoriaMetrics behind the InfluxDB API, 3,000 frames gave 2,909 of 2,909 expected values on both channels; the 91 frames with noise in the readings gave none, as they should. The test scripts are not part of the repository.
 
+#### Open points and findings
+
+| Point | Effect | Status |
+|---|---|---|
+| **ID wrap-around not seen yet.** If the correct last byte is `00`–`02`, the meter sends `fd`–`ff`. If it then also changes the byte before (a borrow), the +3 does not restore the ID | 🟡 such frames are counted as unknown CRC errors and logged by libsml, up to about 1 % of the bug frames (~50 a month); readings are intact either way. The 25 dumped frames had correct last bytes between `07` and `ff` | watch the first monthly report: an "unknown" count around 50 every month means this; it is then one more table entry |
+| **libsml accepts two CRC variants per message** (X.25 or Kermit) | 🟢 a corrupted reading passes by chance in about 1 of 190,000 corrupted frames (21 of 4 million single-byte corruptions); the same in upstream and unaffected by this fork | not changed |
+| **This fork's transport CRC check** accepts the same two variants | 🟢 about 1 of 70,000 corrupted frames is not counted as unknown; libsml still checks every message | not changed |
+| **Upstream: reading past a short channel UUID.** `New channel initialized (uuid=...%s …)` prints `uuid + 30`, and `config_validate_uuid()` does not check the length, so a UUID shorter than 30 characters (e.g. a placeholder with the InfluxDB or MQTT API) makes `printf` read past its end | 🟢 none with real 36-character UUIDs; otherwise garbage in that log line, found with AddressSanitizer | fix on branch [`upstream/channel-log-short-uuid`](https://github.com/isarrider/vzlogger/tree/upstream/channel-log-short-uuid), to be proposed upstream |
+| **vzlogger did not always exit on SIGTERM** in the tests after the serial device had gone away | 🟢 at most a slow `docker stop` (Docker kills it after 10 s) | not investigated |
+
 Installation
 ---------------
 To install, follow the detailed installation instructions at http://wiki.volkszaehler.org/software/controller/vzlogger/installation_cpp-version
