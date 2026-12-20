@@ -108,6 +108,36 @@ Once a month, at the first frame after the month has changed, one warning line p
 | This fork | 🟢 complete | 🟢 one line per month |
 | This fork with `dump_crc_errors` | 🟢 complete | 🟢 the same: fixed frames are not dumped, only unknown CRC errors |
 
+What happens, step by step, for every frame:
+
+1. The transport CRC is checked (X.25 or Kermit, like libsml accepts per message). If it is correct, the frame is parsed as usual.
+2. If it is wrong and the frame starts like a table entry (EasyMeter: `76 0b 45 53 59`), byte `0x13` gets +3. If the open message's CRC and the transport CRC are both valid now, the fix is kept and counted. Otherwise the byte is set back, so the frame is exactly as received.
+3. Every other frame with a CRC error is counted as unknown, dumped if `dump_crc_errors` is on, and parsed: libsml drops only the corrupted message(s) and logs `crc mismatch, dropping message` for each.
+4. Before all of this, the month is checked; at the first frame of a new month the two lines above are logged (only for counters above 0), and the counters start again.
+
+#### How the CRC handling evolved
+
+The fix went through several versions in this fork; each was replaced for the reason given:
+
+| Version | What it did | Why it was replaced |
+|---|---|---|
+| [#20](https://github.com/isarrider/vzlogger/pull/20) | `dump_crc_errors`: log frames with a bad CRC as hex, keep parsing them | still in use; this is how the EasyMeter bug was found |
+| [#25](https://github.com/isarrider/vzlogger/pull/25) | option `repair_crc_errors`: search for a transaction ID byte that makes the CRCs match, and repair it | 🔴 not safe: the transport CRC covers each message with its own CRC, so the two CRCs are not independent, and the search found a match by chance in about 4 % of the frames with a corrupted reading |
+| [#26](https://github.com/isarrider/vzlogger/pull/26) | predict the ID from the neighbouring messages instead of searching | safe, but a config option only for one meter |
+| [#27](https://github.com/isarrider/vzlogger/pull/27) | detailed monthly CRC report (kinds, first/last, average interval), logged even without errors | log every month without need |
+| [#29](https://github.com/isarrider/vzlogger/pull/29) | no option; classify every bad frame, leave the broken open message out when parsing; report only on errors | about 1,000 lines of code and tests for one meter bug |
+| [#30](https://github.com/isarrider/vzlogger/pull/30) | table of known meter bugs, fix one known byte, one line per month | unknown CRC errors were no longer in the monthly report |
+| [#31](https://github.com/isarrider/vzlogger/pull/31) | second monthly line for unknown CRC errors | counting could be wrong in rare cases, see next row |
+| [#32](https://github.com/isarrider/vzlogger/pull/32) | the fixed message's CRC must be valid too; month check before the CRC check | current version |
+
+| | Before #25 | #25–#27 (option on) | #29 | #30 | #31 + #32 (now) |
+|---|---|---|---|---|---|
+| Option needed | – | 🟡 yes | 🟢 no | 🟢 no | 🟢 no |
+| libsml lines from the EasyMeter bug | 🔴 ~4,200 a month | 🟢 0 | 🟢 0 | 🟢 0 | 🟢 0 |
+| Monthly lines on the EasyMeter | – | 2–3 (1 even in a month without errors) | 2 | 1 | 1–2 |
+| Unknown CRC errors in the monthly report | – | 🟢 per kind | 🟢 per kind | 🔴 no | 🟢 one total |
+| Code compared to before #25 | – | ~+700 | ~+1,000 | ~+105 | ~+150 |
+
 Installation
 ---------------
 To install, follow the detailed installation instructions at http://wiki.volkszaehler.org/software/controller/vzlogger/installation_cpp-version
