@@ -17,7 +17,7 @@ This is [isarrider/vzlogger](https://github.com/isarrider/vzlogger), a fork of [
 |---|---|---|---|
 | **InfluxDB: no data loss during database outages, and the outage is visible in the log.** Previously, readings were lost while InfluxDB was unreachable, and the data had a gap for the outage. Readings are now kept in a send queue and only removed once InfluxDB has accepted them, so the gap is filled in once the database is back. The oldest readings are dropped first when the queue is full. **Log:** Each outage logs one line when it starts and one when it ends, both warnings, so they show up at `verbosity` 3 or higher: `InfluxDB insert failed, keeping the readings queued for retry until the database is back` at the first failed insert, and at the first successful insert afterwards the outage duration and what happened to the queued readings, e.g. `InfluxDB insert succeeded again after an outage of 10.0 min: sent 50 queued readings, 250 still queued, 301 dropped`. If the queue overflows, `Send queue full (max_buffer_size 300), dropping the oldest readings until the database is back.` is logged once; the number of dropped readings is in the "succeeded again" line. The CURL and HTTP error lines of every failed attempt are logged as before. A remaining backlog is delivered with the next requests (`max_batch_inserts` readings each, about one per second), so even the backlog of a one-day outage at one reading per second is gone after about 20 seconds. Once per full local hour, each channel with at least 180 readings waiting to be sent also logs how many there are and about how much memory they use, e.g. `481 readings waiting to be sent (channel buffer and send queue, about 30.1 KiB)`. It is a warning, so it shows up at `verbosity` 3 or higher. Below 180 readings nothing is logged, so the log stays quiet when everything works. It works for the Volkszaehler API as well. | `max_buffer_size` on the InfluxDB channel limits the queue, `max_batch_inserts` sets the readings per request | [#1](https://github.com/isarrider/vzlogger/pull/1), [#2](https://github.com/isarrider/vzlogger/pull/2), [#21](https://github.com/isarrider/vzlogger/pull/21), [#17](https://github.com/isarrider/vzlogger/pull/17), [#28](https://github.com/isarrider/vzlogger/pull/28) | pending: [#716](https://github.com/volkszaehler/vzlogger/pull/716), branch [`upstream/influxdb-keep-readings-on-outage`](https://github.com/isarrider/vzlogger/tree/upstream/influxdb-keep-readings-on-outage) |
 | **Docker: builder on `alpine:latest` again.** The builder stage was pinned to `alpine:3.20` to get the build working. With current Alpine (GCC 15.2, CMake 4.2) it builds again on all five platforms, and the builder and runtime stage use the same Alpine release again, so the binary runs against the library versions it was built with. | – | [#10](https://github.com/isarrider/vzlogger/pull/10) | pending: [#718](https://github.com/volkszaehler/vzlogger/pull/718), branch [`fix/dockerfile-alpine-latest`](https://github.com/isarrider/vzlogger/tree/fix/dockerfile-alpine-latest) |
-| **SML: frames with a bad CRC are checked, and a monthly CRC report replaces the per-error log line.** Some meters send a wrong byte in the transaction ID of a message while both CRCs were calculated over the correct ID (EasyMeter Q3A: about every 10 minutes, see [the finding](#finding-easymeter-q3a-sends-a-wrong-transaction-id-every-10-minutes)). libsml dropped that message and logged `crc mismatch, dropping message` each time, although the readings are not affected. vzlogger now checks every frame with a bad transport CRC: if the only corrupted part is the transaction ID of the open or close message, which vzlogger does not use, the frame is parsed without that message, so libsml stays quiet. Nothing is repaired and the frame is never changed. Once a month, and only if there were CRC errors, a report says how many there were, of which kind, and whether readings were lost (`readings intact, no data lost`), see [monthly CRC report](#monthly-crc-report). | none, always on; the report needs `verbosity` 3 or higher | [#25](https://github.com/isarrider/vzlogger/pull/25), [#26](https://github.com/isarrider/vzlogger/pull/26) (the earlier `repair_crc_errors` option, removed again), [#27](https://github.com/isarrider/vzlogger/pull/27), [#29](https://github.com/isarrider/vzlogger/pull/29) | fork only |
+| **SML: known meter bugs are fixed, with one log line per month instead of one per error.** Some meters send a wrong byte in the transaction ID of a message while both CRCs were calculated over the correct ID (EasyMeter Q3A: about every 10 minutes, see [the finding](#finding-easymeter-q3a-sends-a-wrong-transaction-id-every-10-minutes)). libsml dropped that message and logged `crc mismatch, dropping message` each time, although the readings are not affected. vzlogger now knows this bug: a frame with a CRC error that matches it exactly is fixed before parsing, and once a month one line says how many frames were fixed, e.g. `SML: 4464 frames fixed since 2026-12-01 00:00: EasyMeter Q3A sent the transaction ID of SML_PublicOpen.Res 3 too low (readings intact, no data lost)`. More meters can be added to the table, see [known meter bugs](#known-meter-bugs). | none, always on; the monthly line needs `verbosity` 3 or higher | [#25](https://github.com/isarrider/vzlogger/pull/25), [#26](https://github.com/isarrider/vzlogger/pull/26), [#27](https://github.com/isarrider/vzlogger/pull/27) (earlier versions with a `repair_crc_errors` option, replaced), [#29](https://github.com/isarrider/vzlogger/pull/29), [#30](https://github.com/isarrider/vzlogger/pull/30) | fork only |
 | **SML: `dump_crc_errors` keeps parsing frames with a bad CRC.** Upstream drops the whole frame once its transport CRC is wrong. On an EasyMeter Q3A, the bad CRC comes from a wrong byte in the open message while the readings are intact, so that lost a valid reading about every 10 minutes, see [the finding](#finding-easymeter-q3a-sends-a-wrong-transaction-id-every-10-minutes). Here the frame is logged and then parsed, and libsml drops only the corrupted message(s). | `"dump_crc_errors": true` on an SML meter | [#20](https://github.com/isarrider/vzlogger/pull/20) | pending: [#720](https://github.com/volkszaehler/vzlogger/pull/720), branch [`upstream/sml-dump-keep-parsing`](https://github.com/isarrider/vzlogger/tree/upstream/sml-dump-keep-parsing) |
 | **Prebuilt multi-arch Docker image.** GitHub Actions builds the image for amd64, arm64, arm/v7, arm/v6 and riscv64 and publishes it as `ghcr.io/isarrider/vzlogger`, see [Docker](#docker) below. | – | [#4](https://github.com/isarrider/vzlogger/pull/4) | fork only |
 
@@ -74,71 +74,36 @@ What it means in practice:
 | Setup | Effect of these frames |
 |---|---|
 | Without `dump_crc_errors`, before this fork's CRC check | 🟢 no readings lost: libsml drops only the open message and logs `crc mismatch, dropping message`; the readings in the same frame arrive |
-| This fork (always) | 🟢 no readings lost and no log line: the broken open message is left out when parsing, the error is only counted for the [monthly CRC report](#monthly-crc-report) |
+| This fork (always) | 🟢 no readings lost and no log line: the byte is fixed as a [known meter bug](#known-meter-bugs), one line per month says how many frames were fixed |
 | With `dump_crc_errors`, this fork | 🟢 no readings lost: the frame is logged as hex and then parsed as above |
 | With `dump_crc_errors`, upstream | 🟡 one reading lost per error (about every 10 minutes), because the whole frame is dropped; in Grafana this shows up as a 2 s step, or as a repeated value when the query uses `fill(previous)`; the meter counters (1.8.0 etc.) are not affected |
 
 Similar periodic CRC errors have been reported for the EasyMeter Q3M with other SML readers, without the cause being identified.
 
-#### Checking frames with a bad CRC
+#### Known meter bugs
 
-There is no option for this; it always runs. When a frame's transport CRC is wrong, `sml_check_crc_error()` ([`SmlRepair.cpp`](src/protocols/SmlRepair.cpp)) works out what is corrupted. The frame itself is never changed:
+There is no option for this; it always runs, but only on frames that have a CRC error. The section "Known meter bugs" in [`MeterSML.cpp`](src/protocols/MeterSML.cpp) has a table of meters with a known bug. If a frame with a CRC error matches an entry exactly, the wrong byte is fixed before libsml parses the frame:
 
 | Rule | Why |
 |---|---|
-| Exactly one message in the frame has a bad CRC | several bad messages, or a bad transport CRC with all messages intact, point to a different kind of corruption |
-| Only that message's **transaction ID** differs from what it should be | the transaction ID isn't used by vzlogger |
-| The correct ID is **predicted** from the neighbouring messages (previous + 1, next − 1), and the neighbours must agree | transaction IDs in a frame count up by one |
-| With the predicted ID, the message CRC and the transport CRC are both valid (checked on a copy) | confirms that the ID was the only corrupted part, so the readings are intact |
-| The corrupted message is `SML_PublicOpen.Res` (first message) or `SML_PublicClose.Res` (last message) | vzlogger only reads `SML_GetList.Res`, so the frame is parsed without that message and libsml has nothing to drop or log; a corrupted ID in `SML_GetList.Res` is only counted, libsml drops that message as before |
+| The frame must start with the bytes of the entry (EasyMeter: a message with a transaction ID starting with `ESY`) | only that meter is touched |
+| Only the one known byte is changed, by the known amount (EasyMeter: last byte of the `SML_PublicOpen.Res` transaction ID, +3) | nothing else is guessed or searched for |
+| The fixed byte is never in `SML_GetList.Res`, the message with the readings | libsml still checks that message's CRC itself, so a corrupted reading is always dropped, never hidden |
+| The transport CRC must be valid after the fix, otherwise the frame is put back as received | any other error is handled as before: libsml logs `crc mismatch, dropping message`, `dump_crc_errors` dumps the frame |
 
-The prediction matters. Searching for *any* ID byte that makes the CRC match would not be safe: the transport CRC covers each message together with its own CRC, so the two CRCs are not independent, and among the 2550 possible single-byte changes of a 10-byte ID one matches by chance in about 4 % of all frames with a corrupted reading. The first version ([#25](https://github.com/isarrider/vzlogger/pull/25)) did that search and repaired the frame; [#26](https://github.com/isarrider/vzlogger/pull/26) replaced the search with the prediction. The repair itself, and the `repair_crc_errors` option, were removed again because they only made sense for this one meter: leaving the unused message out gives the same result without changing any received byte. Tested against every possible single-byte corruption of two real frames (212 160 cases) and 400 000 random two-byte corruptions: a corrupted reading is never classified as intact.
+Once a month, at the first frame after the month has changed, one warning line per bug that was seen says how many frames were fixed. A month without it logs nothing:
 
-Every frame with a CRC error is logged at `debug` level with its kind, e.g.:
-
-    SML CRC error: transaction ID of SML_PublicOpen.Res, last byte 3 too low: readings intact, no data lost
-
-All other frames with a bad CRC are parsed as before: libsml drops only their corrupted messages and logs `crc mismatch, dropping message`.
-
-#### Monthly CRC report
-
-Once a month, at the first frame after the month has changed, a report for the month that has just ended is logged at warning level (so it shows up at `verbosity` 3 or higher). **A month without CRC errors logs nothing.** All lines start with `SML CRC report <month>:`, so they are easy to find:
-
-    docker logs vzlogger 2>&1 | grep "SML CRC report"
-
-Example for an EasyMeter Q3A (a simulated month with the meter's real error pattern, plus three made-up noise errors):
-
-    SML CRC report 2026-12: 2678400 frames, 4467 with a CRC error (0.167 %)
-    SML CRC report 2026-12: 4464x transaction ID of SML_PublicOpen.Res, last byte 3 too low: readings intact, no data lost; on average every 10.0 min; first 2026-12-01 00:00:37, last 2026-12-31 23:50:37
-    SML CRC report 2026-12: 2x message CRC mismatch in SML_GetList.Res: readings of these frames dropped by libsml; first 2026-12-10 13:00:17, last 2026-12-23 00:01:00
-    SML CRC report 2026-12: 1x transport CRC mismatch only, all messages intact: readings intact; at 2026-12-18 00:00:42
-
-| Line | Content |
-|---|---|
-| First line | number of frames read, how many had a CRC error and their share |
-| One line per kind | what was corrupted, whether readings were lost, how often, the average interval (from 3 occurrences on), and the time of the first and last occurrence (or `at <time>` for a single one); most frequent first, at most 20 kinds |
-
-What the kinds tell you:
-
-| Kind | Readings | Likely cause |
-|---|---|---|
-| `transaction ID of SML_PublicOpen.Res …` or `… SML_PublicClose.Res …`, at a regular interval | 🟢 `readings intact, no data lost` | a meter firmware bug like the EasyMeter's; harmless |
-| `transaction ID of SML_GetList.Res …` | 🟡 `readings of these frames dropped by libsml` | as above, but in the message with the readings |
-| `message CRC mismatch in SML_GetList.Res`, at random times | 🟡 `readings of these frames dropped by libsml` | noise on the optical link |
-| `message CRC mismatch in <other message>` or `transport CRC mismatch only` | 🟢 `readings intact` | noise outside the readings |
-| `frame structure not parseable` or `frame too short` | 🔴 `readings may be lost` | lost or extra bytes: serial side, or a second process reading the same device |
-
-Notes:
+    SML: 4464 frames fixed since 2026-12-01 00:00: EasyMeter Q3A sent the transaction ID of SML_PublicOpen.Res 3 too low (readings intact, no data lost)
 
 - The month change follows the time zone of the vzlogger host or container. A Docker container uses UTC unless `TZ` is set, e.g. `TZ=Europe/Berlin`.
-- The counters live in memory. After a restart, the first report says e.g. `2026-12 (since 2026-12-14 09:12)`.
-- With `dump_crc_errors`, every frame with a bad CRC is also dumped as hex, including the harmless ones.
+- The counter lives in memory, so after a restart the first line starts at the time of the restart.
+- To add a meter, add an entry to `kKnownBugs` with the bytes that identify it, the offset of the wrong byte and the correction; the comment there describes the rules. Frames dumped with `dump_crc_errors` show what is wrong.
 
 | Setup on an EasyMeter Q3A | Readings | Log |
 |---|---|---|
 | Upstream | 🟢 complete | 🟡 one `crc mismatch, dropping message` line about every 10 minutes |
-| This fork | 🟢 complete | 🟢 a few report lines per month |
-| This fork with `dump_crc_errors` | 🟢 complete | 🔴 a 552-byte hex dump about every 10 minutes, for diagnosis only |
+| This fork | 🟢 complete | 🟢 one line per month |
+| This fork with `dump_crc_errors` | 🟢 complete | 🟢 the same: fixed frames are not dumped, only unknown CRC errors |
 
 Installation
 ---------------

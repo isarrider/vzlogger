@@ -27,15 +27,14 @@
  * along with volkszaehler.org. If not, see <http://www.gnu.org/licenses/>.
  */
 
-#include <algorithm>
 #include <errno.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
-#include <vector>
 
 /* serial port */
 #include <fcntl.h>
@@ -55,10 +54,103 @@
 #include "Obis.hpp"
 #include "Options.hpp"
 #include "protocols/MeterSML.hpp"
-#include "protocols/SmlRepair.hpp"
 #include <VZException.hpp>
 
 #define SML_BUFFER_LEN 8096
+
+/*
+ * Known meter bugs
+ * ================
+ * Some meters send frames with a wrong CRC although the readings in them are correct.
+ * libsml would drop the affected message and log "crc mismatch, dropping message" each
+ * time. For every bug listed here, the frame is fixed before parsing, so libsml parses
+ * it without errors. Fixed frames are counted, and once a month one warning line per
+ * bug says how many there were (only if the bug was seen), see _report_known_bugs().
+ * No configuration is needed: a fix only applies to frames that already have a CRC
+ * error and match the bug exactly.
+ *
+ * Rules for a fix, so it can never hide a corrupted reading:
+ *  - it only changes bytes outside the SML_GetList.Res that holds the readings; libsml
+ *    still checks the CRC of that message itself and drops it if it is corrupted
+ *  - the transport CRC must be valid after the fix; otherwise the frame is restored
+ *    and handled like any other CRC error (libsml logs it, dump_crc_errors dumps it)
+ *
+ * To add a meter: add an entry to kKnownBugs. Frames from that meter that show the
+ * bug will then be fixed and reported like the EasyMeter below.
+ */
+namespace {
+struct KnownSmlBug {
+	const char *text;       // for the monthly report
+	unsigned char start[5]; // first bytes of the frame after the start sequence (offset 8)
+	size_t offset;          // offset of the byte the meter sends wrong
+	unsigned char add;      // value to add to that byte to get the correct one
+};
+
+const KnownSmlBug kKnownBugs[] = {
+	// EasyMeter Q3A (server ID "ESY", extended data set after PIN entry): about every
+	// 10 minutes the last byte of the SML_PublicOpen.Res transaction ID is sent 3 too
+	// low, while both CRCs were calculated over the correct value. vzlogger doesn't use
+	// the open message; the readings in the same frame are intact. The frame starts with
+	// 76 (list of 6 = SML message) 0b (transaction ID of 10 bytes) "ESY", so the last
+	// ID byte is at offset 8 + 1 + 1 + 9 = 0x13. If that byte had wrapped around, the
+	// byte before would differ too; then the CRC stays wrong and nothing is changed.
+	// See README, "Finding: EasyMeter Q3A sends a wrong transaction ID every 10 minutes".
+	{"EasyMeter Q3A sent the transaction ID of SML_PublicOpen.Res 3 too low",
+	 {0x76, 0x0b, 'E', 'S', 'Y'},
+	 0x13,
+	 3},
+};
+const int kKnownBugCount = sizeof(kKnownBugs) / sizeof(kKnownBugs[0]);
+} // namespace
+
+int MeterSML::fix_known_bug(unsigned char *frame, size_t len) {
+	for (int i = 0; i < kKnownBugCount; i++) {
+		const KnownSmlBug &bug = kKnownBugs[i];
+		if (len < 16 || bug.offset >= len - 8 ||
+			memcmp(frame + 8, bug.start, sizeof(bug.start)) != 0)
+			continue;
+		frame[bug.offset] += bug.add;
+		if (_transport_crc_ok(frame, len))
+			return i;
+		frame[bug.offset] -= bug.add; // not this bug: restore the frame as received
+	}
+	return -1;
+}
+
+const char *MeterSML::known_bug_text(int bug) {
+	return bug >= 0 && bug < kKnownBugCount ? kKnownBugs[bug].text : "";
+}
+
+/*
+ * Once a month, at the first frame after the month has changed (local time of the
+ * vzlogger host or container), log one line per known bug that was seen, e.g.
+ *   SML: 4464 frames fixed since 2026-12-01 00:00: EasyMeter Q3A sent the transaction
+ *   ID of SML_PublicOpen.Res 3 too low (readings intact, no data lost)
+ * Nothing is logged for a month without known bugs. The counters live in memory, so
+ * after a restart the first line starts at the time of the restart.
+ */
+void MeterSML::_report_known_bugs() {
+	const time_t now = time(NULL);
+	struct tm t;
+	localtime_r(&now, &t);
+	const int month = (t.tm_year + 1900) * 12 + t.tm_mon;
+	if (month == _known_bugs_month)
+		return;
+
+	if (_known_bugs_month >= 0) { // not at the first frame after start
+		char since[32];
+		localtime_r(&_known_bugs_since, &t);
+		strftime(since, sizeof(since), "%Y-%m-%d %H:%M", &t);
+		for (int i = 0; i < kKnownBugCount; i++)
+			if (_known_bug_count[i] > 0)
+				print(log_warning,
+					  "SML: %lu frames fixed since %s: %s (readings intact, no data lost)",
+					  name().c_str(), _known_bug_count[i], since, kKnownBugs[i].text);
+	}
+	_known_bug_count.assign(kKnownBugCount, 0);
+	_known_bugs_since = now;
+	_known_bugs_month = month;
+}
 
 MeterSML::MeterSML(std::list<Option> options)
 	: Protocol("sml"), _host(""), _device(""), BUFFER_LEN(SML_BUFFER_LEN) {
@@ -109,11 +201,9 @@ MeterSML::MeterSML(std::list<Option> options)
 		/* using default value if not specified */
 		_dump_crc_errors = false;
 	}
-	_crc_frames = 0;
-	_crc_errors = 0;
-	_crc_month = -1;
-	_crc_since = 0;
-	_crc_full_month = false;
+	_known_bug_count.assign(kKnownBugCount, 0);
+	_known_bugs_since = 0;
+	_known_bugs_month = -1;
 
 	/* baudrate */
 	int baudrate = 9600; /* default to avoid compiler warning */
@@ -293,39 +383,23 @@ ssize_t MeterSML::read(std::vector<Reading> &rds, size_t n) {
 		return (0);
 	}
 
-	// Check the transport CRC of every frame (temporary workaround until libsml reports
-	// CRC errors, see _transport_crc_ok()). A frame with a CRC error is counted for the
-	// monthly report. If the only corrupted part is a message vzlogger does not use
-	// (e.g. the transaction ID of SML_PublicOpen.Res, which an EasyMeter Q3A sends wrong
-	// about every 10 minutes), the frame is parsed without that message, so libsml does
-	// not drop and log it. The frame itself is never changed.
-	size_t parse_start = 8;        // after the escape sequence and version 1 start
-	size_t parse_len = bytes - 16; // without both escape sequences
-	_crc_frames++;
+	// temporary workaround until libsml reports CRC errors, see _transport_crc_ok()
 	if (!_transport_crc_ok(buffer, bytes)) {
-		const SmlCrcCheck check = sml_check_crc_error(buffer, bytes);
-		_crc_errors++;
-		_crc_count(check.description);
-		print(log_debug, "SML CRC error: %s", name().c_str(), check.description.c_str());
-		if (check.skip_len > 0) {
-			if (check.skip_start == parse_start) { // first message
-				parse_start += check.skip_len;
-				parse_len -= check.skip_len;
-			} else { // last message: parse up to its start
-				parse_len = check.skip_start - parse_start;
-			}
-		}
-		// log the frame as hex if requested
-		if (_dump_crc_errors) {
+		const int bug = fix_known_bug(buffer, bytes);
+		if (bug >= 0) {
+			// fixed, libsml will parse it without errors; counted for the monthly report
+			_known_bug_count[bug]++;
+		} else if (_dump_crc_errors) {
+			// unknown CRC error: libsml drops the corrupted message(s) and logs them
 			print(log_warning, "SML transport CRC mismatch, raw frame (%zu bytes):", name().c_str(),
 				  bytes);
 			_dump_frame(buffer, bytes);
 		}
 	}
-	_crc_monthly_report();
+	_report_known_bugs();
 
 	/* parse SML file & stripping escape sequences */
-	file = sml_file_parse(buffer + parse_start, parse_len);
+	file = sml_file_parse(buffer + 8, bytes - 16);
 
 	/* obtain SML messagebody of type getResponseList */
 	for (short i = 0; i < file->messages_len; i++) {
@@ -364,7 +438,7 @@ ssize_t MeterSML::read(std::vector<Reading> &rds, size_t n) {
  * vzlogger reads SML frames itself instead of using the sml_transport API
  * (see volkszaehler/libsml#147).
  */
-bool MeterSML::_transport_crc_ok(const unsigned char *buf, size_t len) const {
+bool MeterSML::_transport_crc_ok(const unsigned char *buf, size_t len) {
 	if (len < 16)
 		return false;
 	u16 crc = (u16)((buf[len - 2] << 8) | buf[len - 1]);
@@ -514,106 +588,4 @@ int MeterSML::_openDevice(struct termios *old_tio, speed_t baudrate) {
 	tcsetattr(fd, TCSANOW, &tio);
 
 	return fd;
-}
-
-/*
- * Monthly report of SML CRC errors.
- *
- * Logged at the first frame after the month has changed (local time of the vzlogger
- * host or container), covering the month that has just ended, and only if there was
- * at least one CRC error. All lines start with "SML CRC report <period>:" so they can
- * be found with grep. Example for an EasyMeter Q3A:
- *
- *   SML CRC report 2026-12: 2678400 frames, 4464 with a CRC error (0.167 %)
- *   SML CRC report 2026-12: 4464x transaction ID of SML_PublicOpen.Res, last byte 3 too
- *     low: readings intact, no data lost; on average every 10.0 min; first 2026-12-01
- *     00:00:37, last 2026-12-31 23:50:37
- *
- * The counters live in memory, so after a restart the first report only covers the time
- * since the start ("2026-12 (since 2026-12-14 09:12)").
- */
-void MeterSML::_crc_monthly_report() {
-	time_t now = time(NULL);
-	struct tm local;
-	localtime_r(&now, &local);
-	const int month = (local.tm_year + 1900) * 12 + local.tm_mon;
-
-	if (_crc_month < 0) { // first frame after start
-		_crc_month = month;
-		_crc_since = now;
-		return;
-	}
-	if (month == _crc_month)
-		return;
-
-	// the month has changed: report the one that has just ended, if there were errors
-	if (_crc_errors > 0) {
-		char period[64];
-		struct tm since;
-		localtime_r(&_crc_since, &since);
-		if (_crc_full_month)
-			strftime(period, sizeof(period), "%Y-%m", &since);
-		else
-			strftime(period, sizeof(period), "%Y-%m (since %Y-%m-%d %H:%M)", &since);
-
-		print(log_warning, "SML CRC report %s: %lu frames, %lu with a CRC error (%.3f %%)",
-			  name().c_str(), period, _crc_frames, _crc_errors,
-			  _crc_frames ? 100.0 * _crc_errors / _crc_frames : 0.0);
-
-		// one line per kind, most frequent first, at most 20 kinds
-		std::vector<std::pair<std::string, CrcKind>> sorted(_crc_kinds.begin(), _crc_kinds.end());
-		std::sort(
-			sorted.begin(), sorted.end(),
-			[](const std::pair<std::string, CrcKind> &a, const std::pair<std::string, CrcKind> &b) {
-				return a.second.count > b.second.count;
-			});
-		const size_t kMaxKinds = 20;
-		const time_t duration = now - _crc_since;
-		for (size_t i = 0; i < sorted.size() && i < kMaxKinds; i++) {
-			const CrcKind &k = sorted[i].second;
-			char first[32], last[32], when[96], every[48] = "";
-			struct tm t;
-			localtime_r(&k.first, &t);
-			strftime(first, sizeof(first), "%Y-%m-%d %H:%M:%S", &t);
-			localtime_r(&k.last, &t);
-			strftime(last, sizeof(last), "%Y-%m-%d %H:%M:%S", &t);
-			if (k.count == 1)
-				snprintf(when, sizeof(when), "at %s", first);
-			else
-				snprintf(when, sizeof(when), "first %s, last %s", first, last);
-			// average interval, only meaningful for errors that occur regularly
-			if (k.count >= 3) {
-				const double seconds = (double)duration / k.count;
-				if (seconds < 60)
-					snprintf(every, sizeof(every), "; on average every %.1f s", seconds);
-				else if (seconds < 3600)
-					snprintf(every, sizeof(every), "; on average every %.1f min", seconds / 60);
-				else if (seconds < 86400)
-					snprintf(every, sizeof(every), "; on average every %.1f h", seconds / 3600);
-				else
-					snprintf(every, sizeof(every), "; on average every %.1f days", seconds / 86400);
-			}
-			print(log_warning, "SML CRC report %s: %lux %s%s; %s", name().c_str(), period, k.count,
-				  sorted[i].first.c_str(), every, when);
-		}
-		if (sorted.size() > kMaxKinds)
-			print(log_warning, "SML CRC report %s: %zu more kinds not listed", name().c_str(),
-				  period, sorted.size() - kMaxKinds);
-	}
-
-	_crc_frames = 0;
-	_crc_errors = 0;
-	_crc_kinds.clear();
-	_crc_month = month;
-	_crc_since = now;
-	_crc_full_month = true;
-}
-
-// count one CRC error of the given kind, with the time of its first and last occurrence
-void MeterSML::_crc_count(const std::string &kind) {
-	const time_t now = time(NULL);
-	CrcKind &k = _crc_kinds[kind];
-	if (k.count++ == 0)
-		k.first = now;
-	k.last = now;
 }
