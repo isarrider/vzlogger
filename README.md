@@ -75,7 +75,7 @@ What it means in practice:
 |---|---|
 | Without `dump_crc_errors`, before this fork's CRC check | 🟢 no readings lost: libsml drops only the open message and logs `crc mismatch, dropping message`; the readings in the same frame arrive |
 | This fork (always) | 🟢 no readings lost and no log line: the byte is fixed as a [known meter bug](#known-meter-bugs), one line per month says how many frames were fixed |
-| With `dump_crc_errors`, this fork | 🟢 no readings lost: the frame is logged as hex and then parsed as above |
+| With `dump_crc_errors`, this fork | 🟢 no readings lost: frames with this bug are fixed and not dumped; only other (unknown) CRC errors are logged as hex and then parsed as above |
 | With `dump_crc_errors`, upstream | 🟡 one reading lost per error (about every 10 minutes), because the whole frame is dropped; in Grafana this shows up as a 2 s step, or as a repeated value when the query uses `fill(previous)`; the meter counters (1.8.0 etc.) are not affected |
 
 Similar periodic CRC errors have been reported for the EasyMeter Q3M with other SML readers, without the cause being identified.
