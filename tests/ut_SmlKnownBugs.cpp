@@ -11,6 +11,7 @@
 
 #include "protocols/MeterSML.hpp"
 
+#include <sml/sml_crc16.h>
 #include <sml/sml_file.h>
 
 #include <string>
@@ -112,4 +113,22 @@ TEST(SmlKnownBugs, other_meter_is_not_touched) {
 	const auto received = frame;
 	EXPECT_EQ(-1, MeterSML::fix_known_bug(frame.data(), frame.size()));
 	EXPECT_EQ(received, frame);
+}
+
+// Noise elsewhere, and the +3 happens to make the transport CRC match (about 1 in 32768
+// noise frames): the open message CRC check must reject it, so the frame is counted as an
+// unknown CRC error and not as "fixed, no data lost".
+TEST(SmlKnownBugs, chance_transport_crc_match_is_not_counted_as_the_bug) {
+	auto frame = from_hex(kGoodFrame);
+	frame[0x111] ^= 0x04; // noise in the 16.7.0 value
+	// transport CRC that would match after +3 on byte 0x13 (simulates the chance match)
+	auto plus3 = frame;
+	plus3[0x13] += 3;
+	const u16 crc = sml_crc16_calculate(plus3.data(), plus3.size() - 2);
+	frame[frame.size() - 2] = crc >> 8;
+	frame[frame.size() - 1] = crc & 0xff;
+	const auto received = frame;
+
+	EXPECT_EQ(-1, MeterSML::fix_known_bug(frame.data(), frame.size()));
+	EXPECT_EQ(received, frame); // put back as received
 }
