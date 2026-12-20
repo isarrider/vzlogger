@@ -70,15 +70,14 @@ class MeterSML : public vz::protocol::Protocol {
 	bool _use_local_time;
 	bool _dump_crc_errors; // temporary, until libsml reports CRC errors (libsml#147)
 
-	// "repair_crc_errors": restore a corrupted transaction ID byte, see SmlRepair.hpp,
-	// and log a summary of repaired and not repairable frames once a month
-	bool _repair_crc_errors;
-	unsigned long _crc_frames;       // frames read in the current period
-	unsigned long _crc_repaired;     // frames repaired in the current period
-	unsigned long _crc_not_repaired; // frames with a CRC error that could not be repaired
-	int _crc_month;                  // current month as year * 12 + month, -1 = not started
-	time_t _crc_since;               // start of the current period
-	bool _crc_full_month;            // false until the first month change after start
+	// CRC errors are always checked (see SmlRepair.hpp) and reported once a month,
+	// only if there were any. Frames whose only corrupted part is an unused message
+	// (e.g. EasyMeter Q3A: transaction ID of SML_PublicOpen.Res) are parsed without it.
+	unsigned long _crc_frames; // frames read in the current period
+	unsigned long _crc_errors; // frames with a CRC error in the current period
+	int _crc_month;            // current month as year * 12 + month, -1 = not started
+	time_t _crc_since;         // start of the current period
+	bool _crc_full_month;      // false until the first month change after start
 
 	// CRC errors of one kind in the current period, for the monthly report
 	struct CrcKind {
@@ -86,12 +85,9 @@ class MeterSML : public vz::protocol::Protocol {
 		time_t first = 0; // time of the first and the last occurrence
 		time_t last = 0;
 	};
-	// key: description from sml_describe_transaction_id_repair() / sml_describe_crc_error()
-	std::map<std::string, CrcKind> _crc_repaired_kinds;
-	std::map<std::string, CrcKind> _crc_not_repaired_kinds;
-	void _crc_count(std::map<std::string, CrcKind> &kinds, const std::string &kind);
-	void _crc_report_kinds(const char *period, const char *what,
-						   const std::map<std::string, CrcKind> &kinds, time_t duration);
+	// key: SmlCrcCheck::description
+	std::map<std::string, CrcKind> _crc_kinds;
+	void _crc_count(const std::string &kind);
 
 	bool _transport_crc_ok(const unsigned char *buf, size_t len) const;
 	void _dump_frame(const unsigned char *buf, size_t len) const;
