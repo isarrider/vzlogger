@@ -72,8 +72,17 @@
  * Rules for a fix, so it can never hide a corrupted reading:
  *  - it only changes bytes outside the SML_GetList.Res that holds the readings; libsml
  *    still checks the CRC of that message itself and drops it if it is corrupted
- *  - the transport CRC must be valid after the fix; otherwise the frame is restored
- *    and handled like any other CRC error (libsml logs it, dump_crc_errors dumps it)
+ *  - the CRC of the fixed message itself and the transport CRC must both be valid
+ *    after the fix; otherwise the frame is restored and handled like any other CRC
+ *    error (libsml logs it, dump_crc_errors dumps it)
+ *
+ * Why the message CRC too: with the transport CRC alone, noise anywhere else in the
+ * frame would be counted as this bug in about 1 of 32768 cases (the fix makes the
+ * transport CRC match by chance; two CRC variants are accepted). The readings were
+ * never affected by that, libsml still dropped them, but the monthly line would have
+ * said "no data lost". If the corruption is outside the fixed message, that message
+ * was intact and the fix breaks it; a one-byte change is always detected by a 16-bit
+ * CRC, so such a frame can never pass the message CRC check.
  *
  * To add a meter: add an entry to kKnownBugs. Frames from that meter that show the
  * bug will then be fixed and reported like the EasyMeter below.
@@ -84,6 +93,8 @@ struct KnownSmlBug {
 	unsigned char start[5]; // first bytes of the frame after the start sequence (offset 8)
 	size_t offset;          // offset of the byte the meter sends wrong
 	unsigned char add;      // value to add to that byte to get the correct one
+	size_t crc_offset;      // offset of the 63 (TL of the 2-byte CRC) of the message that
+							// contains the byte; the CRC covers offset 8 up to there
 };
 
 const KnownSmlBug kKnownBugs[] = {
@@ -94,11 +105,14 @@ const KnownSmlBug kKnownBugs[] = {
 	// 76 (list of 6 = SML message) 0b (transaction ID of 10 bytes) "ESY", so the last
 	// ID byte is at offset 8 + 1 + 1 + 9 = 0x13. If that byte had wrapped around, the
 	// byte before would differ too; then the CRC stays wrong and nothing is changed.
+	// The open message ends with 63 <CRC hi> <CRC lo> 00 at 0x37 (same in the 552- and
+	// 312-byte data sets, as the message has fixed-length fields).
 	// See README, "Finding: EasyMeter Q3A sends a wrong transaction ID every 10 minutes".
 	{"EasyMeter Q3A sent the transaction ID of SML_PublicOpen.Res 3 too low",
 	 {0x76, 0x0b, 'E', 'S', 'Y'},
 	 0x13,
-	 3},
+	 3,
+	 0x37},
 };
 const int kKnownBugCount = sizeof(kKnownBugs) / sizeof(kKnownBugs[0]);
 } // namespace
@@ -106,11 +120,16 @@ const int kKnownBugCount = sizeof(kKnownBugs) / sizeof(kKnownBugs[0]);
 int MeterSML::fix_known_bug(unsigned char *frame, size_t len) {
 	for (int i = 0; i < kKnownBugCount; i++) {
 		const KnownSmlBug &bug = kKnownBugs[i];
-		if (len < 16 || bug.offset >= len - 8 ||
-			memcmp(frame + 8, bug.start, sizeof(bug.start)) != 0)
+		if (len < 16 || bug.crc_offset + 3 >= len - 8 || bug.offset >= bug.crc_offset ||
+			memcmp(frame + 8, bug.start, sizeof(bug.start)) != 0 || frame[bug.crc_offset] != 0x63)
 			continue;
 		frame[bug.offset] += bug.add;
-		if (_transport_crc_ok(frame, len))
+		// message CRC as libsml checks it: over the message up to the 63, X.25 or Kermit
+		const u16 msg_crc = (u16)((frame[bug.crc_offset + 1] << 8) | frame[bug.crc_offset + 2]);
+		const size_t msg_len = bug.crc_offset - 8;
+		const bool msg_ok = msg_crc == sml_crc16_calculate(frame + 8, msg_len) ||
+							msg_crc == sml_crc16kermit_calculate(frame + 8, msg_len);
+		if (msg_ok && _transport_crc_ok(frame, len))
 			return i;
 		frame[bug.offset] -= bug.add; // not this bug: restore the frame as received
 	}
