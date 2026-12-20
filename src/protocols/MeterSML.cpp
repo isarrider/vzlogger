@@ -414,6 +414,10 @@ ssize_t MeterSML::read(std::vector<Reading> &rds, size_t n) {
 		return (0);
 	}
 
+	// monthly report first, so a CRC error in the first frame of a new month (or the first
+	// frame after start) is counted in the new period
+	_report_known_bugs();
+
 	// temporary workaround until libsml reports CRC errors, see _transport_crc_ok()
 	if (!_transport_crc_ok(buffer, bytes)) {
 		const int bug = fix_known_bug(buffer, bytes);
@@ -431,7 +435,6 @@ ssize_t MeterSML::read(std::vector<Reading> &rds, size_t n) {
 			}
 		}
 	}
-	_report_known_bugs();
 
 	/* parse SML file & stripping escape sequences */
 	file = sml_file_parse(buffer + 8, bytes - 16);
